@@ -225,21 +225,95 @@ function Get-FKDemoResult {
     try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
     $sha = -join ($bytes | ForEach-Object { $_.ToString('x2') })
 
+    # 與 Invoke-ForensiKit 實際回傳的形狀一致：Export-FKEventLog -IncludeVault 每個 channel 有 Live 與 Vault 各一筆，
+    # 加密成功時 Results 最後多一筆 Name = 'EncryptPackage'
+    $results = New-Object System.Collections.Generic.List[object]
+    $results.Add([pscustomobject]@{ Channel = 'Security'; Source = 'Live'; Path = 'live\Security.evtx'; EventCount = 1234; Status = 'OK' })
+    $results.Add([pscustomobject]@{ Channel = 'Microsoft-Windows-Sysmon/Operational'; Source = 'Live'; Path = $null; EventCount = $null; Status = 'Skipped' })
+    $results.Add([pscustomobject]@{ Channel = 'Security'; Source = 'Vault'; Path = 'vault\Security\'; EventCount = 5678; Status = 'OK' })
+    $results.Add([pscustomobject]@{ Name = 'Processes'; Path = 'artifacts\processes.json'; ItemCount = 187; Status = 'OK' })
+
     $packagePath = $null
-    if (-not $NoEncrypt) { $packagePath = "$root.fkpkg" }
+    if (-not $NoEncrypt) {
+        $packagePath = "$root.fkpkg"
+        $results.Add([pscustomobject]@{ Name = 'EncryptPackage'; Path = $packagePath; ItemCount = $null; Status = 'OK' })
+    }
 
     return [pscustomobject]@{
         PackageRoot    = $root
         PackagePath    = $packagePath
         ManifestSha256 = $sha
-        Results        = @(
-            [pscustomobject]@{ Channel = 'Security'; Source = 'Live'; Path = 'evtx/live/Security.evtx'; EventCount = 1234; Status = 'OK' }
-            [pscustomobject]@{ Channel = 'Microsoft-Windows-Sysmon/Operational'; Source = 'Live'; Path = $null; EventCount = 0; Status = 'Skipped' }
-            [pscustomobject]@{ Name = 'Processes'; Path = 'artifacts/processes.json'; ItemCount = 187; Status = 'OK' }
-        )
+        Results        = $results.ToArray()
         DurationSec    = $DelaySeconds
         Status         = 'OK'
     }
+}
+
+function Format-FKGuiResultDetail {
+    <#
+    .SYNOPSIS
+        把 Invoke-ForensiKit 的回傳值整理成 GUI 結果區的文字（每個項目一行，並附上警告與交付提醒）。
+
+    .DESCRIPTION
+        - 事件記錄顯示來源：Live 是目前的 log，Vault 是常駐保全的備份（同一個 channel 會各出現一次）。
+        - Warnings 是背景工作的 Write-Warning 訊息（例如加密失敗、manifest 無法產生），原樣列出。
+        - 加密成功時提醒：明文證據包資料夾仍保留，依 SOP 決定是否刪除（契約第 4 節、Invoke-ForensiKit 不使用 -RemovePlaintext）。
+
+    .PARAMETER Result
+        Invoke-ForensiKit 的回傳值 {PackageRoot; PackagePath; ManifestSha256; Results; DurationSec; Status}。
+
+    .PARAMETER Warnings
+        背景工作的警告訊息。
+
+    .EXAMPLE
+        $ui.Detail.Text = Format-FKGuiResultDetail -Result $result -Warnings @('加密失敗…')
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [Parameter(Mandatory)]
+        $Result,
+
+        [AllowEmptyCollection()]
+        [string[]]$Warnings = @()
+    )
+
+    $lines = New-Object System.Collections.Generic.List[string]
+    $lines.Add("證據包資料夾：$($Result.PackageRoot)")
+    if ($Result.PackagePath) { $lines.Add("加密檔：$($Result.PackagePath)") }
+    $lines.Add("耗時：$($Result.DurationSec) 秒　整體狀態：$($Result.Status)")
+    $lines.Add('')
+
+    foreach ($r in @($Result.Results)) {
+        if (-not $r) { continue }
+        $name = $null
+        if ($r.PSObject.Properties['Channel']) {
+            $name = $r.Channel
+            if ($r.PSObject.Properties['Source'] -and $r.Source -eq 'Vault') { $name = "$name（vault 備份）" }
+        }
+        elseif ($r.PSObject.Properties['Name']) {
+            $name = $r.Name
+            if ($name -eq 'EncryptPackage') { $name = '加密證據包' }
+        }
+        $count = $null
+        if ($r.PSObject.Properties['EventCount'] -and $null -ne $r.EventCount) { $count = "$($r.EventCount) 筆事件" }
+        elseif ($r.PSObject.Properties['ItemCount'] -and $null -ne $r.ItemCount) { $count = "$($r.ItemCount) 筆" }
+        $lines.Add(('[{0,-7}] {1}  {2}' -f $r.Status, $name, $count).TrimEnd())
+    }
+
+    $warn = @($Warnings | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    if ($warn.Count -gt 0) {
+        $lines.Add('')
+        $lines.Add('警告：')
+        foreach ($w in $warn) { $lines.Add("- $w") }
+    }
+
+    if ($Result.PackagePath) {
+        $lines.Add('')
+        $lines.Add('提醒：明文證據包資料夾仍保留在上方位置；交付加密檔後，請依 SOP 決定是否刪除明文資料夾。')
+    }
+
+    return ($lines -join "`r`n")
 }
 
 function Format-FKHashForDisplay {

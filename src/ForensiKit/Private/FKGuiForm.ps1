@@ -443,6 +443,7 @@ function Receive-FKGuiJob {
         if (-not $failure) { $failure = $_.Exception }
     }
     if (-not $failure -and $ps.Streams.Error.Count -gt 0) { $failure = $ps.Streams.Error[0].Exception }
+    $warnings = @($ps.Streams.Warning | ForEach-Object { [string]$_.Message })
     $ps.Dispose()
     Set-FKGuiBusy -Busy $false
 
@@ -452,14 +453,29 @@ function Receive-FKGuiJob {
         if ($failure) { $message = $failure.Message }
         $ui.Status.ForeColor = [System.Drawing.Color]::Firebrick
         $ui.Status.Text = "匯出失敗：$message"
+        if ($warnings.Count -gt 0) { $ui.Detail.Text = "警告：`r`n- " + ($warnings -join "`r`n- ") }
         $null = Show-FKGuiMessage -Text "匯出失敗：$message`r`n`r`n請拍下畫面並聯絡資訊室負責人。" -Icon Error
         return
     }
 
     $ui.Result = $result
     $ui.Hash = [string]$result.ManifestSha256
+    $ui.Detail.Text = Format-FKGuiResultDetail -Result $result -Warnings $warnings
+
+    # manifest 無法產生（Invoke-ForensiKit 回傳 Status = 'Failed'、ManifestSha256 = $null）：沒有可抄寫的雜湊，不能當作完成
+    if (-not $ui.Hash) {
+        $ui.Hash = $null
+        $ui.HashLabel.Text = '—'
+        $ui.Copy.Enabled = $false
+        $ui.Status.ForeColor = [System.Drawing.Color]::Firebrick
+        $ui.Status.Text = "匯出失敗：無法產生 manifest，證據包不完整（狀態 $($result.Status)，詳見下方）。"
+        if ($ui.Demo) { $ui.Status.Text = '[DEMO，非真實證據] ' + $ui.Status.Text }
+        $null = Show-FKGuiMessage -Text "匯出失敗：無法產生 manifest，沒有可抄寫到監管鏈表單的雜湊值。`r`n`r`n證據包資料夾：$($result.PackageRoot)`r`n`r`n請拍下畫面並聯絡資訊室負責人。" -Icon Error
+        return
+    }
+
     $ui.HashLabel.Text = Format-FKHashForDisplay -Hash $ui.Hash
-    $ui.Copy.Enabled = [bool]$ui.Hash
+    $ui.Copy.Enabled = $true
 
     switch ([string]$result.Status) {
         'OK' { $ui.Status.ForeColor = [System.Drawing.Color]::DarkGreen; $ui.Status.Text = '匯出完成。' }
@@ -468,21 +484,7 @@ function Receive-FKGuiJob {
     }
     if ($ui.Demo) { $ui.Status.Text = '[DEMO，非真實證據] ' + $ui.Status.Text }
 
-    $lines = New-Object System.Collections.Generic.List[string]
-    $lines.Add("證據包資料夾：$($result.PackageRoot)")
-    if ($result.PackagePath) { $lines.Add("加密檔：$($result.PackagePath)") }
-    $lines.Add("耗時：$($result.DurationSec) 秒　整體狀態：$($result.Status)")
-    $lines.Add('')
-    foreach ($r in @($result.Results)) {
-        $name = $null
-        if ($r.PSObject.Properties['Channel']) { $name = $r.Channel }
-        elseif ($r.PSObject.Properties['Name']) { $name = $r.Name }
-        $count = $null
-        if ($r.PSObject.Properties['EventCount']) { $count = "$($r.EventCount) 筆事件" }
-        elseif ($r.PSObject.Properties['ItemCount']) { $count = "$($r.ItemCount) 筆" }
-        $lines.Add(('[{0,-7}] {1}  {2}' -f $r.Status, $name, $count))
-    }
-    $ui.Detail.Text = $lines -join "`r`n"
-
-    $null = Show-FKGuiMessage -Text ("匯出完成。請把畫面上的 manifest SHA-256 抄寫到紙本監管鏈表單，並由交付人與接收人簽名。`r`n`r`n" + $ui.HashLabel.Text) -Icon Information
+    $done = '匯出完成。'
+    if ([string]$result.Status -ne 'OK') { $done = "匯出結束，但有項目失敗（狀態 $($result.Status)，詳見視窗下方）。" }
+    $null = Show-FKGuiMessage -Text ("$($done)請把畫面上的 manifest SHA-256 抄寫到紙本監管鏈表單，並由交付人與接收人簽名。`r`n`r`n" + $ui.HashLabel.Text) -Icon Information
 }

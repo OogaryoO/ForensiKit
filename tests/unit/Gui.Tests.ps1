@@ -124,6 +124,120 @@ Describe 'Format-FKHashForDisplay（T10）' -Tag 'T10' {
     }
 }
 
+Describe 'Format-FKGuiResultDetail（T10）' -Tag 'T10' {
+
+    BeforeAll {
+        $script:Res = [pscustomobject]@{
+            PackageRoot    = 'E:\FK_2026-001_PC_20261130T000000Z'
+            PackagePath    = 'E:\FK_2026-001_PC_20261130T000000Z.fkpkg'
+            ManifestSha256 = ('a' * 64)
+            Results        = @(
+                [pscustomobject]@{ Channel = 'Security'; Source = 'Live'; Path = 'live\Security.evtx'; EventCount = 12; Status = 'OK' }
+                [pscustomobject]@{ Channel = 'Security'; Source = 'Vault'; Path = 'vault\Security\'; EventCount = 34; Status = 'OK' }
+                [pscustomobject]@{ Channel = 'Microsoft-Windows-Sysmon/Operational'; Source = 'Live'; Path = $null; EventCount = $null; Status = 'Skipped' }
+                [pscustomobject]@{ Name = 'Processes'; Path = 'artifacts\processes.json'; ItemCount = 5; Status = 'OK' }
+                [pscustomobject]@{ Name = 'EncryptPackage'; Path = 'E:\x.fkpkg'; ItemCount = $null; Status = 'OK' }
+            )
+            DurationSec    = 12.3
+            Status         = 'OK'
+        }
+    }
+
+    It '同一個 channel 的 Live 與 Vault 分開標示' {
+        $r = $script:Res
+        $text = InModuleScope ForensiKit -Parameters @{ R = $r } { param($R) Format-FKGuiResultDetail -Result $R }
+        $lines = $text -split "`r`n"
+        $lines | Should -Contain '[OK     ] Security  12 筆事件'
+        $lines | Should -Contain '[OK     ] Security（vault 備份）  34 筆事件'
+    }
+
+    It 'EventCount / ItemCount 為 $null 時不顯示筆數' {
+        $r = $script:Res
+        $text = InModuleScope ForensiKit -Parameters @{ R = $r } { param($R) Format-FKGuiResultDetail -Result $R }
+        $lines = $text -split "`r`n"
+        $lines | Should -Contain '[Skipped] Microsoft-Windows-Sysmon/Operational'
+        $lines | Should -Contain '[OK     ] 加密證據包'
+    }
+
+    It '列出背景工作的警告；有加密檔時提醒明文資料夾仍保留' {
+        $r = $script:Res
+        $text = InModuleScope ForensiKit -Parameters @{ R = $r } { param($R) Format-FKGuiResultDetail -Result $R -Warnings @('測試警告') }
+        $text | Should -BeLike '*警告：*- 測試警告*'
+        $text | Should -BeLike '*明文證據包資料夾仍保留*'
+    }
+
+    It '不加密（PackagePath = $null）時不提醒明文資料夾' {
+        $r = $script:Res.PSObject.Copy()
+        $r.PackagePath = $null
+        $text = InModuleScope ForensiKit -Parameters @{ R = $r } { param($R) Format-FKGuiResultDetail -Result $R }
+        $text | Should -Not -BeLike '*明文證據包資料夾仍保留*'
+        $text | Should -Not -BeLike '*加密檔：*'
+    }
+}
+
+Describe 'GUI 處理 Invoke-ForensiKit 的實際回傳（T10）' -Tag 'T10' {
+    # 背景工作改用假的 runspace 輸出 Invoke-ForensiKit 形狀的結果與 Write-Warning，不碰系統
+
+    BeforeAll {
+        Mock -ModuleName ForensiKit Show-FKGuiMessage { $true }
+        Mock -ModuleName ForensiKit Get-FKDefaultOutputRoot { [pscustomobject]@{ Path = $TestDrive; IsRemovable = $true; Note = '測試用' } }
+
+        function Complete-TestJob {
+            param($Ui, [string]$Script)
+            $ps = [System.Management.Automation.PowerShell]::Create()
+            $null = $ps.AddScript($Script)
+            $Ui.Job = @{ PowerShell = $ps; Handle = $ps.BeginInvoke(); StartedUtc = [datetime]::UtcNow }
+            $deadline = [datetime]::UtcNow.AddSeconds(30)
+            while (-not $Ui.Job.Handle.IsCompleted -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+            InModuleScope ForensiKit { Receive-FKGuiJob }
+        }
+    }
+
+    BeforeEach {
+        $script:Ui = InModuleScope ForensiKit { Initialize-FKGuiForm }
+    }
+
+    AfterEach {
+        $script:Ui.Timer.Dispose()
+        $script:Ui.Form.Dispose()
+    }
+
+    It 'manifest 無法產生（Status = Failed、ManifestSha256 = $null）：顯示失敗，不提示抄寫雜湊' {
+        Complete-TestJob -Ui $script:Ui -Script @'
+Write-Warning '無法產生 manifest：磁碟已滿'
+[pscustomobject]@{ PackageRoot = 'E:\FK_x'; PackagePath = $null; ManifestSha256 = $null; Results = @(); DurationSec = 1; Status = 'Failed' }
+'@
+        $script:Ui.Hash | Should -BeNullOrEmpty
+        $script:Ui.Copy.Enabled | Should -BeFalse
+        $script:Ui.HashLabel.Text | Should -Be '—'
+        $script:Ui.Status.Text | Should -BeLike '*匯出失敗*manifest*'
+        $script:Ui.Detail.Text | Should -BeLike '*磁碟已滿*'
+        Should -Invoke -ModuleName ForensiKit Show-FKGuiMessage -Times 1 -Exactly -ParameterFilter { $Icon -eq 'Error' -and $Text -like '*manifest*' }
+        Should -Invoke -ModuleName ForensiKit Show-FKGuiMessage -Times 0 -Exactly -ParameterFilter { $Icon -eq 'Information' }
+    }
+
+    It '加密失敗（Status = Partial）：顯示雜湊、警告訊息，並在完成對話框註明有項目失敗' {
+        Complete-TestJob -Ui $script:Ui -Script @"
+Write-Warning '加密失敗，明文證據包仍保留在 E:\FK_x：存取被拒'
+[pscustomobject]@{ PackageRoot = 'E:\FK_x'; PackagePath = `$null; ManifestSha256 = '$('b' * 64)'; DurationSec = 2; Status = 'Partial'
+  Results = @([pscustomobject]@{ Name = 'EncryptPackage'; Path = `$null; ItemCount = `$null; Status = 'Failed' }) }
+"@
+        $script:Ui.Hash | Should -Be ('b' * 64)
+        $script:Ui.Copy.Enabled | Should -BeTrue
+        $script:Ui.Status.Text | Should -BeLike '*部分項目失敗*'
+        $script:Ui.Detail.Text | Should -Match ([regex]::Escape('[Failed ] 加密證據包'))
+        $script:Ui.Detail.Text | Should -BeLike '*加密失敗，明文證據包仍保留*'
+        Should -Invoke -ModuleName ForensiKit Show-FKGuiMessage -Times 1 -Exactly -ParameterFilter { $Icon -eq 'Information' -and $Text -like '*有項目失敗*監管鏈*' }
+    }
+
+    It '背景工作 throw（例如不是管理員）：顯示錯誤訊息' {
+        Complete-TestJob -Ui $script:Ui -Script "throw '需要系統管理員權限'"
+        $script:Ui.Status.Text | Should -BeLike '*匯出失敗*需要系統管理員權限*'
+        $script:Ui.StartButton.Enabled | Should -BeTrue
+        Should -Invoke -ModuleName ForensiKit Show-FKGuiMessage -Times 1 -Exactly -ParameterFilter { $Icon -eq 'Error' }
+    }
+}
+
 Describe 'GUI 視窗（T10，DEMO 模式）' -Tag 'T10' {
 
     BeforeAll {
