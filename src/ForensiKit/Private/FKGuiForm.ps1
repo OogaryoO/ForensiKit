@@ -82,6 +82,8 @@ function Initialize-FKGuiForm {
 
     $layout = New-Object System.Windows.Forms.TableLayoutPanel
     $layout.Dock = [System.Windows.Forms.DockStyle]::Fill
+    # 螢幕太矮時視窗會被縮到可用區域內（見 add_Load），內容放不下就出現捲軸，而不是被工作列擋住
+    $layout.AutoScroll = $true
     $layout.Padding = New-Object System.Windows.Forms.Padding(14)
     $layout.ColumnCount = 3
     [void]$layout.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, 120)))
@@ -198,8 +200,9 @@ function Initialize-FKGuiForm {
     Add-FKRow -Control $ui.StartButton -Span 3
 
     $ui.Progress = New-Object System.Windows.Forms.ProgressBar
-    $ui.Progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
-    $ui.Progress.MarqueeAnimationSpeed = 0
+    # 閒置時用 Continuous（空白）；匯出中才切成 Marquee，完成時填滿（見 Set-FKGuiBusy、Receive-FKGuiJob）
+    $ui.Progress.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+    $ui.Progress.Value = 0
     $ui.Progress.Anchor = $anchorLR
     Add-FKRow -Control $ui.Progress -Span 3
 
@@ -260,6 +263,16 @@ function Initialize-FKGuiForm {
     $ui.Copy.add_Click({ if ($script:FKGui.Hash) { [System.Windows.Forms.Clipboard]::SetText($script:FKGui.Hash) } })
     $ui.StartButton.add_Click({ Invoke-FKGuiExport })
     $ui.Timer.add_Tick({ Receive-FKGuiJob })
+    $form.add_Load({
+            param($formSender, $e)
+            $null = $e
+            # Load 時 DPI 縮放已套用；視窗比螢幕可用區域大時縮小並置中（VM 實測：100% 縮放下結果區就被工作列擋住）
+            $area = [System.Windows.Forms.Screen]::FromControl($formSender).WorkingArea
+            $formSender.MinimumSize = New-Object System.Drawing.Size(
+                [Math]::Min($formSender.MinimumSize.Width, $area.Width),
+                [Math]::Min($formSender.MinimumSize.Height, $area.Height))
+            $formSender.Bounds = Get-FKGuiFitRectangle -Bounds $formSender.Bounds -WorkingArea $area
+        })
     $form.add_FormClosing({
             param($formSender, $e)
             $null = $formSender
@@ -343,7 +356,16 @@ function Set-FKGuiBusy {
     $pwEnabled = (-not $Busy) -and (-not $ui.NoEncrypt.Checked)
     $ui.Password.Enabled = $pwEnabled
     $ui.Password2.Enabled = $pwEnabled
-    if ($Busy) { $ui.Progress.MarqueeAnimationSpeed = 30 } else { $ui.Progress.MarqueeAnimationSpeed = 0 }
+    # Marquee 把速度設 0 會讓方塊凍在半路，看起來像還沒跑完（VM 實測），所以結束時改回 Continuous
+    if ($Busy) {
+        $ui.Progress.Style = [System.Windows.Forms.ProgressBarStyle]::Marquee
+        $ui.Progress.MarqueeAnimationSpeed = 30
+    }
+    else {
+        $ui.Progress.MarqueeAnimationSpeed = 0
+        $ui.Progress.Style = [System.Windows.Forms.ProgressBarStyle]::Continuous
+        $ui.Progress.Value = 0
+    }
 }
 
 function Invoke-FKGuiExport {
@@ -476,6 +498,7 @@ function Receive-FKGuiJob {
 
     $ui.HashLabel.Text = Format-FKHashForDisplay -Hash $ui.Hash
     $ui.Copy.Enabled = $true
+    $ui.Progress.Value = $ui.Progress.Maximum
 
     switch ([string]$result.Status) {
         'OK' { $ui.Status.ForeColor = [System.Drawing.Color]::DarkGreen; $ui.Status.Text = '匯出完成。' }

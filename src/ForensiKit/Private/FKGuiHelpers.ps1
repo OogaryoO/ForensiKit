@@ -339,3 +339,31 @@ function Format-FKHashForDisplay {
     if (@($groups).Count -le 8) { return ($groups -join ' ') }
     return (($groups[0..7] -join ' ') + [Environment]::NewLine + ($groups[8..($groups.Count - 1)] -join ' '))
 }
+
+function Get-FKGuiFitRectangle {
+    <#
+    .SYNOPSIS
+        把視窗範圍縮到螢幕可用區域（扣掉工作列）以內並置中，避免小螢幕或高 DPI 時結果區被工作列擋住。
+
+    .PARAMETER Bounds
+        視窗目前的範圍（DPI 縮放後的像素）。
+
+    .PARAMETER WorkingArea
+        視窗所在螢幕的可用區域（Screen.WorkingArea）。
+
+    .EXAMPLE
+        Get-FKGuiFitRectangle -Bounds $form.Bounds -WorkingArea ([System.Windows.Forms.Screen]::FromControl($form).WorkingArea)
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Drawing.Rectangle])]
+    param(
+        [Parameter(Mandatory)][System.Drawing.Rectangle]$Bounds,
+        [Parameter(Mandatory)][System.Drawing.Rectangle]$WorkingArea
+    )
+
+    $width = [Math]::Min($Bounds.Width, $WorkingArea.Width)
+    $height = [Math]::Min($Bounds.Height, $WorkingArea.Height)
+    $x = $WorkingArea.Left + [int](($WorkingArea.Width - $width) / 2)
+    $y = $WorkingArea.Top + [int](($WorkingArea.Height - $height) / 2)
+    return (New-Object System.Drawing.Rectangle($x, $y, $width, $height))
+}

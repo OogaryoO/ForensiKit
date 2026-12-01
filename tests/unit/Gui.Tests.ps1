@@ -124,6 +124,40 @@ Describe 'Format-FKHashForDisplay（T10）' -Tag 'T10' {
     }
 }
 
+Describe 'Get-FKGuiFitRectangle（T10）' -Tag 'T10' {
+
+    It '視窗比可用區域高時縮到可用區域內並置中' {
+        InModuleScope ForensiKit {
+            # 1024×768 螢幕扣掉 48 像素工作列；視窗 776×739（100% 縮放的實際大小）
+            $area = New-Object System.Drawing.Rectangle(0, 0, 1024, 720)
+            $r = Get-FKGuiFitRectangle -Bounds (New-Object System.Drawing.Rectangle(100, 20, 776, 739)) -WorkingArea $area
+            $r.Height | Should -Be 720
+            $r.Width | Should -Be 776
+            $r.Top | Should -Be 0
+            $r.Bottom | Should -BeLessOrEqual $area.Bottom
+            $r.Left | Should -Be 124
+        }
+    }
+
+    It '150% 縮放時寬高都超出，兩邊都縮小' {
+        InModuleScope ForensiKit {
+            $area = New-Object System.Drawing.Rectangle(0, 0, 1280, 672)
+            $r = Get-FKGuiFitRectangle -Bounds (New-Object System.Drawing.Rectangle(0, 0, 1164, 1108)) -WorkingArea $area
+            $r.Height | Should -Be 672
+            $r.Width | Should -Be 1164
+        }
+    }
+
+    It '可用區域不在原點（多螢幕或工作列在上方）時仍落在區域內' {
+        InModuleScope ForensiKit {
+            $area = New-Object System.Drawing.Rectangle(1920, 40, 1920, 1040)
+            $r = Get-FKGuiFitRectangle -Bounds (New-Object System.Drawing.Rectangle(0, 0, 776, 739)) -WorkingArea $area
+            $area.Contains($r) | Should -BeTrue
+            $r.Size | Should -Be (New-Object System.Drawing.Size(776, 739))
+        }
+    }
+}
+
 Describe 'Format-FKGuiResultDetail（T10）' -Tag 'T10' {
 
     BeforeAll {
@@ -291,10 +325,14 @@ Describe 'GUI 視窗（T10，DEMO 模式）' -Tag 'T10' {
         $ui.Password.Text = 'P@ssw0rd!'
         $ui.Password2.Text = 'P@ssw0rd!'
 
+        $ui.Progress.Style | Should -Be 'Continuous'
+        $ui.Progress.Value | Should -Be 0
+
         Invoke-TestClick $ui.StartButton
         $ui.Job | Should -Not -BeNullOrEmpty
         $ui.StartButton.Enabled | Should -BeFalse
         $ui.Password.Text | Should -Be ''
+        $ui.Progress.Style | Should -Be 'Marquee'
 
         $deadline = [datetime]::UtcNow.AddSeconds(60)
         while (-not $ui.Job.Handle.IsCompleted -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 200 }
@@ -306,6 +344,9 @@ Describe 'GUI 視窗（T10，DEMO 模式）' -Tag 'T10' {
         $ui.Status.Text | Should -BeLike '*DEMO*完成*'
         $ui.Detail.Text | Should -BeLike '*Security*'
         $ui.StartButton.Enabled | Should -BeTrue
+        # 完成後進度條填滿，不留凍住的 Marquee 方塊（VM 實測發現）
+        $ui.Progress.Style | Should -Be 'Continuous'
+        $ui.Progress.Value | Should -Be $ui.Progress.Maximum
         Should -Invoke -ModuleName ForensiKit Show-FKGuiMessage -Times 1 -Exactly -ParameterFilter { $Icon -eq 'Information' -and $Text -like '*監管鏈*' }
     }
 }
