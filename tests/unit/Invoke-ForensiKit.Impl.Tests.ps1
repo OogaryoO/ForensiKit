@@ -247,4 +247,84 @@ Describe 'Invoke-ForensiKit 實作細節（T09）' -Tag 'T09a', 'T09' {
             }
         }
     }
+
+    Context '中途被中止（#40）' {
+
+        BeforeAll {
+            # Pester 的 Mock 不跨 runspace，所以在新的 runspace 載入模組後，直接把每個步驟換成假函式（不碰系統）。
+            # $StopAt 指定的步驟會建立 signal 檔後卡住，等測試呼叫 PowerShell.Stop()（與 GUI 關閉視窗相同）。
+            function Invoke-AndStop([string]$StopAt, [string]$OutputRoot, [System.Security.SecureString]$Password) {
+                $signal = Join-Path $OutputRoot 'signal.txt'
+                $ps = [PowerShell]::Create()
+                try {
+                    [void]$ps.AddScript({
+                            param($ModulePath, $StopAt, $Signal, $OutputRoot, $Password)
+                            $ErrorActionPreference = 'Stop'
+                            $m = Import-Module $ModulePath -Force -PassThru
+                            & $m {
+                                param($StopAt, $Signal)
+                                $script:StopAt = $StopAt
+                                $script:Signal = $Signal
+                                function script:Wait-TestStop([string]$Step) {
+                                    if ($Step -eq $script:StopAt) { [System.IO.File]::WriteAllText($script:Signal, $Step); Start-Sleep -Seconds 60 }
+                                }
+                                function script:Test-FKAdmin { $true }
+                                function script:Export-FKEventLog { Wait-TestStop 'Export' }
+                                function script:Get-FKArtifact { Wait-TestStop 'Artifact' }
+                                if ($script:StopAt -eq 'Manifest') { function script:New-FKManifest { Wait-TestStop 'Manifest' } }
+                                function script:Protect-FKPackage { Wait-TestStop 'Encrypt' }
+                            } $StopAt $Signal
+                            $now = [datetime]::UtcNow
+                            # 在模組內呼叫，確保用到上面的假函式
+                            & $m { param($a) Invoke-ForensiKit @a } @{ CaseId = 'STOP'; Operator = 'unit'; StartUtc = $now.AddHours(-1); EndUtc = $now; OutputRoot = $OutputRoot; Password = $Password }
+                        }).AddArgument($script:ModulePath).AddArgument($StopAt).AddArgument($signal).AddArgument($OutputRoot).AddArgument($Password)
+                    $handle = $ps.BeginInvoke()
+                    $deadline = [datetime]::UtcNow.AddSeconds(30)
+                    while (-not (Test-Path -LiteralPath $signal) -and -not $handle.IsCompleted -and [datetime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 100 }
+                    if (-not (Test-Path -LiteralPath $signal)) { throw "沒有執行到 $StopAt：$($ps.Streams.Error -join '; ') $($ps.InvocationStateInfo.Reason)" }
+                    $ps.Stop()
+                }
+                finally { $ps.Dispose() }
+                return (Get-ChildItem -LiteralPath $OutputRoot -Directory).FullName
+            }
+        }
+
+        It '在「<Stage>」階段被中止：action log 最後一筆是 Abort，沒有 manifest' -ForEach @(
+            @{ StopAt = 'Export'; Stage = '匯出事件記錄' }
+            @{ StopAt = 'Artifact'; Stage = '收集 artifact' }
+            @{ StopAt = 'Manifest'; Stage = '產生 manifest' }
+        ) {
+            $root = Invoke-AndStop -StopAt $StopAt -OutputRoot $script:out -Password (New-SecureText 'P@ssw0rd-for-unit-test')
+            (Join-Path $root 'manifest.json') | Should -Not -Exist
+            $log = Read-Actions $root
+            $log[-1].action | Should -Be 'Abort'
+            $log[-1].status | Should -Be 'Failed'
+            $log[-1].target | Should -Be $root
+            $log[-1].detail | Should -Match "「$Stage」階段執行被中止"
+            @($log | Where-Object { $_.status -eq 'Failed' }).Count | Should -Be 1 -Because '中止不應被記成該步驟的錯誤'
+        }
+
+        It '加密途中被中止：不寫 Abort，明文證據包仍通過 Test-FKPackage' {
+            $root = Invoke-AndStop -StopAt 'Encrypt' -OutputRoot $script:out -Password (New-SecureText 'P@ssw0rd-for-unit-test')
+            @(Read-Actions $root | ForEach-Object action)[-1] | Should -Be 'CreateManifest'
+            (Test-FKPackage -PackageRoot $root).IsValid | Should -BeTrue
+        }
+
+        It '未預期的錯誤：照樣 throw，Abort 記錄錯誤訊息，action log 會關閉' {
+            Mock Write-FKAction -ModuleName ForensiKit -ParameterFilter { $Action -eq 'EncryptPackage' } { throw 'unexpected boom' }
+            $p = $script:common.Clone()
+            $p.Remove('NoEncrypt')
+            $p.Password = New-SecureText 'P@ssw0rd-for-unit-test'
+            { Invoke-ForensiKit @p } | Should -Throw -ExpectedMessage '*unexpected boom*'
+            $log = Read-Actions (Get-ChildItem -LiteralPath $script:out -Directory).FullName
+            $log[-1].action | Should -Be 'Abort'
+            $log[-1].detail | Should -Match 'unexpected boom'
+            InModuleScope ForensiKit { Get-FKActionLogPath } | Should -BeNullOrEmpty
+        }
+
+        It '正常完成時沒有 Abort' {
+            $r = Invoke-ForensiKit @script:common
+            @(Read-Actions $r.PackageRoot | ForEach-Object action) | Should -Not -Contain 'Abort'
+        }
+    }
 }
