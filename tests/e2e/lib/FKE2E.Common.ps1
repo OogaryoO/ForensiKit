@@ -13,6 +13,7 @@
         Get-FKE2EPackageEvent           讀證據包 evtx/live 與 evtx/vault 下的所有事件
         Select-FKE2EUniqueEvent         以 Channel＋RecordId＋時間＋EventId 去重（vault 相鄰備份重疊 5 分鐘）
       比對
+        Read-FKE2EJsonArray             讀 expected/Sx.json 並逐筆輸出（避開 PS 5.1 ConvertFrom-Json 的陣列包裝）
         ConvertFrom-FKE2EMatch          把 expected 的 match 字串（"A=x;B=y"）拆成條件
         Get-FKE2EEventField             取出事件 XML 中的 System、EventData、UserData 欄位
         Test-FKE2EEventMatch            事件是否符合全部條件
@@ -57,6 +58,25 @@ function Format-FKE2EUtc {
     param([AllowNull()][object]$Value)
     if ($null -eq $Value) { return '' }
     return (ConvertTo-FKE2EUtc -Value $Value).ToString($script:FKE2EIsoFormat, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Read-FKE2EJsonArray {
+    <#
+    .SYNOPSIS
+        讀取 JSON 陣列檔（例如 expected/Sx.json），逐筆輸出陣列中的元素。
+    .DESCRIPTION
+        PowerShell 5.1 的 ConvertFrom-Json 會把 JSON 陣列當成「一個」物件輸出到管線，
+        直接寫 @(Get-Content … | ConvertFrom-Json) 會得到「只有一個元素、而那個元素是整個陣列」的結果
+        （VM 實測時 AC4 因此當掉）。本函式先存進變數再展開，呼叫端用 @(Read-FKE2EJsonArray …) 即可。
+        檔案內容是單一物件時，輸出該物件一次。
+    .PARAMETER Path
+        JSON 檔路徑（UTF-8，可有 BOM）。
+    #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $parsed = Get-Content -LiteralPath $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($item in @($parsed)) { $item }
 }
 
 function ConvertFrom-FKE2EChannelFileName {

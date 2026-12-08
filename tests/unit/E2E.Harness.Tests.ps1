@@ -53,6 +53,40 @@ Describe 'ConvertTo-FKE2EUtc / Format-FKE2EUtc' {
     }
 }
 
+Describe 'Read-FKE2EJsonArray（PS 5.1 的 ConvertFrom-Json 陣列包裝，VM 實測時 AC4 曾因此當掉）' {
+    It 'JSON 陣列逐筆輸出，每筆的欄位是單一值而不是陣列' {
+        $p = Join-Path $TestDrive 'arr.json'
+        [IO.File]::WriteAllText($p, '[{"channel":"Security","eventId":4625},{"channel":"Security","eventId":4624}]')
+        $r = @(Read-FKE2EJsonArray -Path $p)
+        $r.Count | Should -Be 2
+        [int]$r[0].eventId | Should -Be 4625
+        [int]$r[1].eventId | Should -Be 4624
+    }
+    It '單一物件時輸出一筆' {
+        $p = Join-Path $TestDrive 'one.json'
+        [IO.File]::WriteAllText($p, '{"channel":"Security","eventId":1102}')
+        $r = @(Read-FKE2EJsonArray -Path $p)
+        $r.Count | Should -Be 1
+        [int]$r[0].eventId | Should -Be 1102
+    }
+    It '可讀 UTF-8 with BOM' {
+        $p = Join-Path $TestDrive 'bom.json'
+        [IO.File]::WriteAllText($p, '[{"eventId":1}]', (New-Object Text.UTF8Encoding $true))
+        [int]@(Read-FKE2EJsonArray -Path $p)[0].eventId | Should -Be 1
+    }
+    It 'repo 中每個 expected/Sx.json 都能直接交給 Measure-FKE2EExpectation（每條預期一筆結果）' {
+        $files = @(Get-ChildItem -LiteralPath (Join-Path $PSScriptRoot '..\e2e\expected') -Filter 'S*.json' -File)
+        $files.Count | Should -BeGreaterThan 0
+        foreach ($f in $files) {
+            $exp = @(Read-FKE2EJsonArray -Path $f.FullName)
+            $exp.Count | Should -BeGreaterThan 0 -Because $f.Name
+            $rows = @(Measure-FKE2EExpectation -Scenario $f.BaseName -Expectation $exp -EventRecord @() -WindowStartUtc $script:T0 -WindowEndUtc $script:T0.AddMinutes(1))
+            $rows.Count | Should -Be $exp.Count -Because $f.Name
+            foreach ($row in $rows) { $row.EventId | Should -BeOfType [int] }
+        }
+    }
+}
+
 Describe 'ConvertFrom-FKE2EMatch' {
     It '空字串或空白沒有條件' {
         @(ConvertFrom-FKE2EMatch -Match '').Count | Should -Be 0

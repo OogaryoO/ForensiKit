@@ -57,7 +57,8 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `-SkipInstall` | 常駐保全已經裝好時不再安裝（跑 S6 時排程仍必須存在） |
 | `-NoCleanup` | 結束後保留情境建立的帳號、排程與機碼，方便手動檢查 |
 | `-OutputRoot` | 工作目錄，預設 `tests\e2e\run\e2e-<yyyyMMddTHHmmssZ>` |
-| `-VaultTimeoutSec` | 等 vault 備份排程完成的上限秒數，預設 600 |
+| `-VaultTimeoutSec` | 等 vault 備份排程完成的上限秒數，預設 1800（VM 實測時 S6 前的增量備份全程約 23 分鐘；逾時就不跑 S6，AC5 判定失敗） |
+| `-Commit` | 寫進結果表的 commit；用 `git archive` 的 zip 放進 VM 時沒有 `.git`，可由呼叫端傳入 |
 
 ### 各 AC 怎麼判定
 

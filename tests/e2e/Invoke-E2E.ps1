@@ -35,7 +35,13 @@
     這次執行的工作目錄（證據包、解密結果、結果表）。預設 tests\e2e\run\e2e-<yyyyMMddTHHmmssZ>（已 gitignore）。
 
 .PARAMETER VaultTimeoutSec
-    等待 vault 備份排程完成的上限秒數，預設 600。
+    等待 vault 備份排程完成的上限秒數，預設 1800。
+    VM 實測（2026-12-08）時，SYSTEM 啟動 PowerShell 並載入模組就要 3–6 分鐘，S6 前的增量備份全程 23 分鐘，
+    所以上限不能太短；逾時的話不會執行 S6（避免清掉唯一的紀錄），AC5 會判定失敗。
+
+.PARAMETER Commit
+    寫進結果表的 commit。以 git archive 的 zip 把 repo 放進 VM 時沒有 .git，可由呼叫端傳入；
+    沒有傳入時嘗試 git rev-parse，失敗則為 unknown。
 
 .EXAMPLE
     Set-ExecutionPolicy -Scope Process Bypass
@@ -64,7 +70,9 @@ param(
     [string]$OutputRoot,
 
     [ValidateRange(30, 3600)]
-    [int]$VaultTimeoutSec = 600
+    [int]$VaultTimeoutSec = 1800,
+
+    [string]$Commit
 )
 
 Set-StrictMode -Version 2.0
@@ -229,22 +237,25 @@ if ($selected -contains 'S6') {
 
 # ---- 環境資訊 ----
 Import-Module (Join-Path -Path $repoRoot -ChildPath 'src\ForensiKit\ForensiKit.psd1') -Force
-$commit = 'unknown'
-try {
-    $git = Get-Command -Name git -ErrorAction SilentlyContinue
-    if ($git) {
-        $c = (& git -C $repoRoot rev-parse --short HEAD 2>$null)
-        if ($LASTEXITCODE -eq 0 -and $c) { $commit = [string]$c }
+$commitId = 'unknown'
+if ($Commit) { $commitId = $Commit }
+elseif (Test-Path -LiteralPath (Join-Path -Path $repoRoot -ChildPath '.git')) {
+    try {
+        $git = Get-Command -Name git -ErrorAction SilentlyContinue
+        if ($git) {
+            $c = (& git -C $repoRoot rev-parse --short HEAD 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $c) { $commitId = [string]$c }
+        }
     }
+    catch { $commitId = 'unknown' }
 }
-catch { $commit = 'unknown' }
 $sysmonLog = Get-WinEvent -ListLog 'Microsoft-Windows-Sysmon/Operational' -ErrorAction SilentlyContinue
 $os = Get-CimInstance -ClassName Win32_OperatingSystem
 $environment = [pscustomobject]@{
     ComputerName = $env:COMPUTERNAME
     OsVersion    = ('{0} ({1})' -f $os.Caption, $os.Version)
     PSVersion    = $PSVersionTable.PSVersion.ToString()
-    Commit       = $commit
+    Commit       = $commitId
     Sysmon       = $(if ($sysmonLog) { '已安裝' } else { '未安裝（S3–S5 的 Sysmon 事件將無法命中）' })
     RunAtUtc     = (Format-FKE2EUtc -Value $runAt)
 }
@@ -483,7 +494,16 @@ try {
     $exported = @($liveFiles | ForEach-Object { ConvertFrom-FKE2EChannelFileName -Name $_.BaseName })
     $fullBytes = [long](($fullSizes | Where-Object { $exported -contains $_.Channel -and $null -ne $_.Bytes } | Measure-Object -Property Bytes -Sum).Sum)
     $size = Measure-FKE2ESizeReduction -PackageBytes $liveBytes -FullCopyBytes $fullBytes
-    $ac3Detail = ('evtx/live {0:N0} bytes vs 整檔複製 {1:N0} bytes（{2} 個 channel）' -f $size.PackageBytes, $size.FullCopyBytes, $exported.Count)
+    $ac3Detail = ('evtx/live {0:N0} bytes vs 整檔複製 {1:N0} bytes（{2} 個 channel）；時段長度 {3:N0} 秒' -f $size.PackageBytes, $size.FullCopyBytes, $exported.Count, ($windowEnd - $windowStart).TotalSeconds)
+    # 各 channel 明細（live / 原檔，KB），方便判斷是哪個 channel 拉大了證據包
+    $perChannel = foreach ($lf in $liveFiles) {
+        $ch = ConvertFrom-FKE2EChannelFileName -Name $lf.BaseName
+        $full = @($fullSizes | Where-Object { $_.Channel -eq $ch })
+        $fullKb = '?'
+        if ($full.Count -gt 0 -and $null -ne $full[0].Bytes) { $fullKb = [math]::Round($full[0].Bytes / 1KB) }
+        '{0} {1}/{2} KB' -f $ch, [math]::Round($lf.Length / 1KB), $fullKb
+    }
+    $ac3Detail += '；' + (@($perChannel) -join '，')
     if ($null -eq $size.ReductionPct) {
         $acResults.Add((New-FKE2EAcResult -Id 'AC3' -Name '體積' -Status 'SKIP' -Measured '無法取得原始 log 大小' -Threshold '縮小 ≥ 50%' -Detail $ac3Detail))
     }
@@ -497,7 +517,7 @@ try {
         if ($s.Scenario -eq 'S7') { continue }
         $expFile = Join-Path -Path $expectedDir -ChildPath ('{0}.json' -f $s.Scenario)
         if (-not (Test-Path -LiteralPath $expFile)) { continue }
-        $exp = @(Get-Content -LiteralPath $expFile -Raw -Encoding UTF8 | ConvertFrom-Json)
+        $exp = @(Read-FKE2EJsonArray -Path $expFile)
         if (-not $s.StartUtc -or -not $s.EndUtc) {
             # 情境失敗或沒有時間紀錄：所有預期都算未命中
             foreach ($x in $exp) {
