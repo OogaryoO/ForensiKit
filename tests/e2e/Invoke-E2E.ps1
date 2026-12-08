@@ -235,7 +235,7 @@ function Wait-FKE2EVaultBackup {
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
         Start-Sleep -Seconds 5
         $newest = Get-FKE2ENewestVaultBackupUtc -VaultRoot $VaultRoot
-        $st = Test-FKE2EVaultBackupComplete -Line (Read-FKE2ESharedLine -Path $logPath) -SinceUtc $since -Channel $Channel
+        $st = Test-FKE2EVaultBackupComplete -Line @(Read-FKE2ESharedLine -Path $logPath) -SinceUtc $since -Channel $Channel
         if ($null -ne $newest -and $newest -ge $since -and $st.Complete) {
             return [pscustomobject]@{ Completed = $true; Failed = $st.Failed; Missing = @(); NewestBackupUtc = $newest; WaitedSec = [math]::Round($sw.Elapsed.TotalSeconds); TriggerExitCode = $triggerExit }
         }
@@ -703,7 +703,12 @@ finally {
     else {
         $notes.Add('使用 -NoCleanup：fk_ 測試帳號、排程與 Run 機碼仍留在 VM 中。')
     }
-    if ($selected -contains 'S6') { $notes.Add('本次執行了 S6（已清除 Security log），請把 VM 還原到快照 clean-baseline。') }
+    if (@($scenarioRuns | Where-Object { $_.Scenario -eq 'S6' -and $_.Status -ne 'Skipped' }).Count -gt 0) {
+        $notes.Add('本次執行了 S6（已清除 Security log），請把 VM 還原到乾淨的快照再跑下一次。')
+    }
+    elseif (-not $SkipInstall) {
+        $notes.Add('本次安裝了常駐保全（排程與 vault），請把 VM 還原到乾淨的快照再跑下一次。')
+    }
 }
 
 # ---- 9. 結果 ----

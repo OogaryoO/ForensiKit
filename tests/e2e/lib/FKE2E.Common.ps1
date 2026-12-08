@@ -511,11 +511,13 @@ function Test-FKE2EVaultBackupComplete {
     #>
     [CmdletBinding()]
     param(
-        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Line,
+        # AllowNull：action_log.jsonl 還沒建立時，呼叫端讀到的是「空陣列」，PS 5.1 經函式回傳後會變成 $null
+        [Parameter(Mandatory = $true)][AllowNull()][AllowEmptyCollection()][AllowEmptyString()][string[]]$Line,
         [Parameter(Mandatory = $true)][datetime]$SinceUtc,
         [Parameter(Mandatory = $true)][string[]]$Channel
     )
 
+    if ($null -eq $Line) { $Line = @() }
     $since = ConvertTo-FKE2EUtc -Value $SinceUtc
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $failed = New-Object 'System.Collections.Generic.List[string]'

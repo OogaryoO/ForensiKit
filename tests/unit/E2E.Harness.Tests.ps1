@@ -393,6 +393,12 @@ Describe 'Test-FKE2EVaultBackupComplete' {
         $r.Complete | Should -BeFalse
         @($r.Missing).Count | Should -Be 3
     }
+    It '接受 $null（讀檔函式回傳空陣列時 PS 5.1 給的是 $null；VM 第三次實測在這裡中斷）' {
+        function Get-NoLine { return @() }
+        $r = Test-FKE2EVaultBackupComplete -Line (Get-NoLine) -SinceUtc $script:T0 -Channel $script:Chs
+        $r.Complete | Should -BeFalse
+        @($r.Missing).Count | Should -Be 3
+    }
 }
 
 Describe 'New-FKE2EAcResult / Get-FKE2EOverallStatus' {
