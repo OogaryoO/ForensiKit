@@ -22,6 +22,7 @@
       量測
         Test-FKE2ETimeWindow            AC2：事件是否 100% 落在 [StartUtc, EndUtc]
         Measure-FKE2ESizeReduction      AC3：證據包 live EVTX 比整檔複製小多少
+        Test-FKE2EVaultBackupComplete   依 vault 的 action_log.jsonl 判斷一次備份是否已處理完所有 channel
         New-FKE2EAcResult               一列 AC 結果
         ConvertTo-FKE2EMarkdown         把整份結果轉成可貼到 Issue 的 Markdown
 
@@ -486,6 +487,54 @@ function Get-FKE2EFullLogSize {
             }
         }
         [pscustomobject]@{ Channel = $ch; Path = $path; Bytes = $bytes }
+    }
+}
+
+function Test-FKE2EVaultBackupComplete {
+    <#
+    .SYNOPSIS
+        依 vault 根目錄的 action_log.jsonl 判斷「SinceUtc 之後開始的那次備份」是否已處理完所有 channel。
+    .DESCRIPTION
+        Invoke-FKVaultBackup 每處理完一個 channel（OK、Failed 或 Skipped）就寫一行
+        {"timeUtc":…,"action":"VaultBackup","target":<channel>,"status":…}。
+        所有設定中的 channel 都出現 timeUtc ≥ SinceUtc 的 VaultBackup 紀錄，就表示這次備份已經跑完。
+        不使用 Get-ScheduledTask：VM 實測時它一次要 20 秒，E2E 還曾卡在這一步。
+        無法解析的行（例如正在寫入的最後一行）略過。
+    .PARAMETER Line
+        action_log.jsonl 的內容（每行一筆）。
+    .PARAMETER SinceUtc
+        只計算這個時間（含）之後的紀錄。
+    .PARAMETER Channel
+        設定中的 channel 清單。
+    .OUTPUTS
+        [pscustomobject] @{ Complete; Seen; Missing; Failed }
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][AllowEmptyString()][string[]]$Line,
+        [Parameter(Mandatory = $true)][datetime]$SinceUtc,
+        [Parameter(Mandatory = $true)][string[]]$Channel
+    )
+
+    $since = ConvertTo-FKE2EUtc -Value $SinceUtc
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $failed = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($l in $Line) {
+        if ([string]::IsNullOrWhiteSpace($l)) { continue }
+        try { $o = ConvertFrom-Json -InputObject $l -ErrorAction Stop } catch { continue }
+        if ($null -eq $o -or -not $o.PSObject.Properties['action'] -or [string]$o.action -ne 'VaultBackup') { continue }
+        if (-not $o.PSObject.Properties['timeUtc'] -or -not $o.PSObject.Properties['target']) { continue }
+        try { $t = ConvertTo-FKE2EUtc -Value ([string]$o.timeUtc) } catch { continue }
+        if ($t -lt $since) { continue }
+        $null = $seen.Add([string]$o.target)
+        if ($o.PSObject.Properties['status'] -and [string]$o.status -eq 'Failed') { $failed.Add([string]$o.target) }
+    }
+    $missing = @($Channel | Where-Object { -not $seen.Contains($_) })
+    return [pscustomobject]@{
+        Complete = ($missing.Count -eq 0)
+        Seen     = @($seen)
+        Missing  = $missing
+        Failed   = $failed.ToArray()
     }
 }
 

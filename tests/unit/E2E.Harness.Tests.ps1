@@ -346,6 +346,55 @@ Describe 'Read-FKE2EEvtx / Get-FKE2EPackageEvent' {
     }
 }
 
+Describe 'Test-FKE2EVaultBackupComplete' {
+    BeforeAll {
+        $script:Chs = @('Security', 'System', 'Microsoft-Windows-Sysmon/Operational')
+        function New-VaultLine {
+            param([string]$Time, [string]$Target, [string]$Status = 'OK', [string]$Action = 'VaultBackup')
+            '{{"timeUtc":"{0}","action":"{1}","target":"{2}","detail":"x","status":"{3}"}}' -f $Time, $Action, $Target, $Status
+        }
+    }
+    It '所有 channel 都有 SinceUtc 之後的紀錄才算完成' {
+        $lines = @(
+            New-VaultLine -Time '2026-11-20T03:15:10Z' -Target 'Security'
+            New-VaultLine -Time '2026-11-20T03:15:20Z' -Target 'System' -Status 'Skipped'
+            New-VaultLine -Time '2026-11-20T03:15:30Z' -Target 'Microsoft-Windows-Sysmon/Operational' -Status 'Failed'
+        )
+        $r = Test-FKE2EVaultBackupComplete -Line $lines -SinceUtc $script:T0 -Channel $script:Chs
+        $r.Complete | Should -BeTrue
+        @($r.Missing).Count | Should -Be 0
+        @($r.Failed) | Should -Be @('Microsoft-Windows-Sysmon/Operational')
+    }
+    It 'SinceUtc 之前的紀錄（上一次備份）不算' {
+        $lines = @(
+            New-VaultLine -Time '2026-11-20T03:10:00Z' -Target 'Security'
+            New-VaultLine -Time '2026-11-20T03:10:00Z' -Target 'System'
+            New-VaultLine -Time '2026-11-20T03:15:00Z' -Target 'Microsoft-Windows-Sysmon/Operational'
+        )
+        $r = Test-FKE2EVaultBackupComplete -Line $lines -SinceUtc $script:T0 -Channel $script:Chs
+        $r.Complete | Should -BeFalse
+        @($r.Missing) | Should -Be @('Security', 'System')
+        @($r.Seen) | Should -Be @('Microsoft-Windows-Sysmon/Operational')
+    }
+    It '略過其他 action、空行與寫到一半的行；channel 名稱不分大小寫' {
+        $lines = @(
+            ''
+            New-VaultLine -Time '2026-11-20T03:16:00Z' -Target 'Security' -Action 'InstallFiles'
+            New-VaultLine -Time '2026-11-20T03:16:00Z' -Target 'security'
+            New-VaultLine -Time '2026-11-20T03:16:00Z' -Target 'SYSTEM'
+            '{"timeUtc":"2026-11-20T03:16:01Z","action":"VaultBa'
+        )
+        $r = Test-FKE2EVaultBackupComplete -Line $lines -SinceUtc $script:T0 -Channel $script:Chs
+        $r.Complete | Should -BeFalse
+        @($r.Missing) | Should -Be @('Microsoft-Windows-Sysmon/Operational')
+    }
+    It 'action log 還不存在（空陣列）時未完成' {
+        $r = Test-FKE2EVaultBackupComplete -Line @() -SinceUtc $script:T0 -Channel $script:Chs
+        $r.Complete | Should -BeFalse
+        @($r.Missing).Count | Should -Be 3
+    }
+}
+
 Describe 'New-FKE2EAcResult / Get-FKE2EOverallStatus' {
     It '只接受 PASS、FAIL、SKIP、MANUAL' {
         { New-FKE2EAcResult -Id 'AC1' -Name 'x' -Status 'OK' -Measured '' -Threshold 't' } | Should -Throw

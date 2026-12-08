@@ -125,6 +125,12 @@ function Get-FKE2EVaultRoot {
     return (& $module { (Get-FKPreservationConfig).preservation.vaultRoot })
 }
 
+function Get-FKE2EVaultChannel {
+    <# 常駐保全實際備份的 channel 清單（與 Invoke-FKVaultBackup 相同來源）。 #>
+    $module = Get-Module -Name ForensiKit
+    return @(& $module { @((Get-FKPreservationConfig).channels) | ForEach-Object { [string]$_ } })
+}
+
 function Get-FKE2ENewestVaultBackupUtc {
     <# vault\Security 中最新一份備份檔名的時間（備份開始的 UTC）；沒有時回傳 $null。 #>
     param([Parameter(Mandatory = $true)][string]$VaultRoot)
@@ -141,39 +147,107 @@ function Get-FKE2ENewestVaultBackupUtc {
     return $newest
 }
 
+function Write-FKE2EProgress {
+    <#
+        主控台輸出，同時附加一行「UTC 時間＋訊息」到 <OutputRoot>\progress.log（不經緩衝，立即寫檔）。
+        Start-Transcript 在 PS 5.1 會緩衝，VM 實測時從主機看不出卡在哪一步，所以另外寫這個檔。
+    #>
+    param([Parameter(Mandatory = $true)][AllowEmptyString()][string]$Message, [ConsoleColor]$Color = [ConsoleColor]::Gray)
+    Write-FKScenarioLine $Message -Color $Color
+    if ($script:FKE2EProgressLog) {
+        $line = '{0}  {1}{2}' -f [datetime]::UtcNow.ToString("yyyy-MM-dd'T'HH:mm:ss'Z'", $inv), $Message, [Environment]::NewLine
+        try { [IO.File]::AppendAllText($script:FKE2EProgressLog, $line, (New-Object -TypeName System.Text.UTF8Encoding -ArgumentList $false)) } catch { Write-Verbose $_.Exception.Message }
+    }
+}
+
+function Invoke-FKE2ENative {
+    <#
+        執行外部程式並限制時間（逾時就結束該程式），回傳 { ExitCode, Output, TimedOut }。
+        用來呼叫 schtasks.exe，避免任何一個呼叫把整個 E2E 卡住。
+    #>
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [Parameter(Mandatory = $true)][string[]]$ArgumentList,
+        [int]$TimeoutSec = 60
+    )
+    $psi = New-Object -TypeName System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $FilePath
+    $psi.Arguments = (@($ArgumentList | ForEach-Object { if ($_ -match '\s') { '"{0}"' -f $_ } else { $_ } }) -join ' ')
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.CreateNoWindow = $true
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $p.StandardOutput.ReadToEndAsync()
+    $stderr = $p.StandardError.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch { Write-Verbose $_.Exception.Message }
+        return [pscustomobject]@{ ExitCode = $null; Output = ''; TimedOut = $true }
+    }
+    return [pscustomobject]@{ ExitCode = $p.ExitCode; Output = ($stdout.Result + $stderr.Result).Trim(); TimedOut = $false }
+}
+
+function Read-FKE2ESharedLine {
+    <# 讀取可能正被其他行程（SYSTEM 的備份排程）寫入的文字檔；檔案不存在時回傳空陣列。 #>
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return @() }
+    try {
+        $fs = New-Object -TypeName System.IO.FileStream -ArgumentList $Path, ([IO.FileMode]::Open), ([IO.FileAccess]::Read), ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)
+        try {
+            $sr = New-Object -TypeName System.IO.StreamReader -ArgumentList $fs, ([Text.Encoding]::UTF8)
+            $text = $sr.ReadToEnd()
+        }
+        finally { $fs.Dispose() }
+    }
+    catch { return @() }
+    return @($text -split "`r?`n")
+}
+
 function Wait-FKE2EVaultBackup {
     <#
-        等排程工作 \ForensiKit\VaultBackup 執行完成，而且 vault\Security 出現「開始時間 ≥ SinceUtc」的備份。
-        -Trigger：先以 Start-ScheduledTask 觸發一次。回傳 { Completed, LastTaskResult, NewestBackupUtc, WaitedSec }。
+        等「SinceUtc 之後開始」的那次 vault 備份處理完所有 channel。判斷依據（都不經過 Get-ScheduledTask）：
+          1. vault\Security 有檔名時間 ≥ SinceUtc 的備份（備份確實是在 SinceUtc 之後才開始）；
+          2. vault\action_log.jsonl 中，設定的每個 channel 都有 timeUtc ≥ SinceUtc 的 VaultBackup 紀錄（Test-FKE2EVaultBackupComplete）。
+        VM 實測時 Get-ScheduledTask 一次要 20 秒，E2E 還曾在這一步卡住超過 50 分鐘，所以改用檔案判斷。
+        -Trigger：先以 schtasks.exe /run 觸發一次（限時 60 秒）。
+        回傳 { Completed, Failed, Missing, NewestBackupUtc, WaitedSec, TriggerExitCode }。
     #>
     param(
         [Parameter(Mandatory = $true)][string]$VaultRoot,
+        [Parameter(Mandatory = $true)][string[]]$Channel,
+        [Parameter(Mandatory = $true)][datetime]$SinceUtc,
         [Parameter(Mandatory = $true)][int]$TimeoutSec,
         [switch]$Trigger
     )
-    $since = Get-FKE2EWholeSecond -Utc ([datetime]::UtcNow)
+    $since = Get-FKE2EWholeSecond -Utc $SinceUtc
+    $triggerExit = $null
     if ($Trigger) {
-        Start-ScheduledTask -TaskPath '\ForensiKit\' -TaskName 'VaultBackup'
+        $schtasks = Join-Path -Path $env:SystemRoot -ChildPath 'System32\schtasks.exe'
+        $r = Invoke-FKE2ENative -FilePath $schtasks -ArgumentList @('/run', '/tn', '\ForensiKit\VaultBackup') -TimeoutSec 60
+        $triggerExit = $(if ($r.TimedOut) { 'timeout' } else { $r.ExitCode })
+        Write-FKE2EProgress ('    schtasks /run → {0}' -f $triggerExit)
     }
-    else {
-        # 安裝時已觸發；從安裝前一點點開始算
-        $since = $since.AddMinutes(-5)
-    }
+    $logPath = Join-Path -Path $VaultRoot -ChildPath 'action_log.jsonl'
     $sw = [Diagnostics.Stopwatch]::StartNew()
-    $result = $null
+    $nextReport = 60
     $newest = $null
+    $st = $null
     while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
-        Start-Sleep -Seconds 3
-        $task = Get-ScheduledTask -TaskPath '\ForensiKit\' -TaskName 'VaultBackup' -ErrorAction SilentlyContinue
-        if (-not $task) { break }
-        $info = Get-ScheduledTaskInfo -InputObject $task
+        Start-Sleep -Seconds 5
         $newest = Get-FKE2ENewestVaultBackupUtc -VaultRoot $VaultRoot
-        if ([string]$task.State -ne 'Running' -and $null -ne $newest -and $newest -ge $since.AddSeconds(-1)) {
-            $result = $info.LastTaskResult
-            return [pscustomobject]@{ Completed = $true; LastTaskResult = $result; NewestBackupUtc = $newest; WaitedSec = [math]::Round($sw.Elapsed.TotalSeconds) }
+        $st = Test-FKE2EVaultBackupComplete -Line (Read-FKE2ESharedLine -Path $logPath) -SinceUtc $since -Channel $Channel
+        if ($null -ne $newest -and $newest -ge $since -and $st.Complete) {
+            return [pscustomobject]@{ Completed = $true; Failed = $st.Failed; Missing = @(); NewestBackupUtc = $newest; WaitedSec = [math]::Round($sw.Elapsed.TotalSeconds); TriggerExitCode = $triggerExit }
+        }
+        if ($sw.Elapsed.TotalSeconds -ge $nextReport) {
+            Write-FKE2EProgress ('    …等了 {0:N0} 秒；已完成 {1}/{2} 個 channel；vault\Security 最新備份 {3}' -f $sw.Elapsed.TotalSeconds, @($st.Seen).Count, $Channel.Count, (Format-FKE2EUtc -Value $newest)) -Color DarkGray
+            $nextReport += 60
         }
     }
-    return [pscustomobject]@{ Completed = $false; LastTaskResult = $result; NewestBackupUtc = $newest; WaitedSec = [math]::Round($sw.Elapsed.TotalSeconds) }
+    $missing = @()
+    $failed = @()
+    if ($st) { $missing = $st.Missing; $failed = $st.Failed }
+    return [pscustomobject]@{ Completed = $false; Failed = $failed; Missing = $missing; NewestBackupUtc = $newest; WaitedSec = [math]::Round($sw.Elapsed.TotalSeconds); TriggerExitCode = $triggerExit }
 }
 
 function New-FKE2ERandomSecureString {
@@ -217,6 +291,7 @@ $packageDir = Join-Path -Path $OutputRoot -ChildPath 'package'
 $decryptDir = Join-Path -Path $OutputRoot -ChildPath 'decrypted'
 $tamperDir = Join-Path -Path $OutputRoot -ChildPath 'tamper'
 foreach ($d in @($packageDir, $decryptDir, $tamperDir)) { $null = New-Item -ItemType Directory -Path $d -Force }
+$script:FKE2EProgressLog = Join-Path -Path $OutputRoot -ChildPath 'progress.log'
 
 $notes = New-Object 'System.Collections.Generic.List[string]'
 $scenarioRuns = New-Object 'System.Collections.Generic.List[object]'
@@ -270,20 +345,24 @@ $password = $null
 $exitCode = 1
 try {
     # ---- 1. 常駐保全 ----
+    $installSince = [datetime]::UtcNow
     if (-not $SkipInstall) {
-        Write-FKScenarioLine ''
-        Write-FKScenarioLine '[1] 安裝常駐保全（Install-FKPreservation）…' -Color Cyan
+        Write-FKE2EProgress ''
+        Write-FKE2EProgress '[1] 安裝常駐保全（Install-FKPreservation）…' -Color Cyan
         $install = Install-FKPreservation
-        Write-FKScenarioLine ('    Status={0}；VaultRoot={1}；TaskRegistered={2}' -f $install.Status, $install.VaultRoot, $install.TaskRegistered) -Color Gray
+        Write-FKE2EProgress ('    Status={0}；VaultRoot={1}；TaskRegistered={2}' -f $install.Status, $install.VaultRoot, $install.TaskRegistered)
         if ($install.Status -eq 'Failed') { throw 'Install-FKPreservation 失敗，無法繼續。' }
     }
     $vaultRoot = Get-FKE2EVaultRoot
-    $vaultTaskExists = [bool](Get-ScheduledTask -TaskPath '\ForensiKit\' -TaskName 'VaultBackup' -ErrorAction SilentlyContinue)
+    $vaultChannels = Get-FKE2EVaultChannel
+    $schtasksExe = Join-Path -Path $env:SystemRoot -ChildPath 'System32\schtasks.exe'
+    $q = Invoke-FKE2ENative -FilePath $schtasksExe -ArgumentList @('/query', '/tn', '\ForensiKit\VaultBackup') -TimeoutSec 60
+    $vaultTaskExists = (-not $q.TimedOut -and $q.ExitCode -eq 0)
     if ($vaultTaskExists -and -not $SkipInstall) {
-        Write-FKScenarioLine '    等待 vault 備份完成…' -Color Gray
-        $w = Wait-FKE2EVaultBackup -VaultRoot $vaultRoot -TimeoutSec $VaultTimeoutSec
-        Write-FKScenarioLine ('    Completed={0}；LastTaskResult={1}；最新備份={2}；等了 {3} 秒' -f $w.Completed, $w.LastTaskResult, (Format-FKE2EUtc -Value $w.NewestBackupUtc), $w.WaitedSec) -Color Gray
-        if (-not $w.Completed) { $notes.Add('安裝後的第一次 vault 備份未在時限內完成。') }
+        Write-FKE2EProgress '    等待安裝時觸發的第一次 vault 備份完成…'
+        $w = Wait-FKE2EVaultBackup -VaultRoot $vaultRoot -Channel $vaultChannels -SinceUtc $installSince -TimeoutSec $VaultTimeoutSec
+        Write-FKE2EProgress ('    Completed={0}；Failed={1}；Missing={2}；最新備份={3}；等了 {4} 秒' -f $w.Completed, (@($w.Failed) -join ','), (@($w.Missing) -join ','), (Format-FKE2EUtc -Value $w.NewestBackupUtc), $w.WaitedSec)
+        if (-not $w.Completed) { $notes.Add(('安裝後的第一次 vault 備份未在 {0} 秒內完成（尚未完成的 channel：{1}）。' -f $VaultTimeoutSec, (@($w.Missing) -join ', '))) }
     }
     elseif (-not $vaultTaskExists -and $selected -contains 'S6') {
         throw '跑 S6 需要常駐保全（vault 備份排程），但找不到 \ForensiKit\VaultBackup。請拿掉 -SkipInstall。'
@@ -292,7 +371,7 @@ try {
     # ---- 2. S7（時段外）→ 訂定 StartUtc ----
     if ($selected -contains 'S7') {
         Write-FKScenarioLine ''
-        Write-FKScenarioLine '[2] S7：時段外雜訊' -Color Cyan
+        Write-FKE2EProgress '[2] S7：時段外雜訊' -Color Cyan
         $t0 = [datetime]::UtcNow
         try {
             $null = & (Get-FKE2EScenarioScript -Id 'S7')
@@ -307,13 +386,14 @@ try {
     }
     $windowStart = Get-FKE2EWholeSecond -Utc ([datetime]::UtcNow) -Up
     Wait-FKE2EUntil -Utc $windowStart
-    Write-FKScenarioLine ('    匯出時段起點 StartUtc = {0}' -f (Format-FKE2EUtc -Value $windowStart)) -Color DarkCyan
+    Write-FKE2EProgress ('    匯出時段起點 StartUtc = {0}' -f (Format-FKE2EUtc -Value $windowStart)) -Color DarkCyan
 
     # ---- 3. S1–S5 ----
     Write-FKScenarioLine ''
-    Write-FKScenarioLine '[3] 攻擊模擬情境' -Color Cyan
+    Write-FKE2EProgress '[3] 攻擊模擬情境' -Color Cyan
     foreach ($id in @('S1', 'S2', 'S3', 'S4', 'S5')) {
         if ($selected -notcontains $id) { continue }
+        Write-FKE2EProgress ('    開始 {0}' -f $id) -Color DarkGray
         $t0 = [datetime]::UtcNow
         try {
             $null = & (Get-FKE2EScenarioScript -Id $id)
@@ -328,11 +408,11 @@ try {
     # ---- 4. vault 備份 → S6 ----
     if ($selected -contains 'S6') {
         Write-FKScenarioLine ''
-        Write-FKScenarioLine '[4] 觸發 vault 備份（把 S1–S4 的事件存進 vault），再執行 S6' -Color Cyan
-        $w = Wait-FKE2EVaultBackup -VaultRoot $vaultRoot -TimeoutSec $VaultTimeoutSec -Trigger
-        Write-FKScenarioLine ('    Completed={0}；LastTaskResult={1}；最新備份={2}；等了 {3} 秒' -f $w.Completed, $w.LastTaskResult, (Format-FKE2EUtc -Value $w.NewestBackupUtc), $w.WaitedSec) -Color Gray
+        Write-FKE2EProgress '[4] 觸發 vault 備份（把 S1–S4 的事件存進 vault），再執行 S6' -Color Cyan
+        $w = Wait-FKE2EVaultBackup -VaultRoot $vaultRoot -Channel $vaultChannels -SinceUtc ([datetime]::UtcNow) -TimeoutSec $VaultTimeoutSec -Trigger
+        Write-FKE2EProgress ('    Completed={0}；Failed={1}；Missing={2}；最新備份={3}；等了 {4} 秒' -f $w.Completed, (@($w.Failed) -join ','), (@($w.Missing) -join ','), (Format-FKE2EUtc -Value $w.NewestBackupUtc), $w.WaitedSec)
         if (-not $w.Completed) {
-            $notes.Add('S6 前的 vault 備份未在時限內完成，為避免清掉唯一的紀錄，S6 未執行。')
+            $notes.Add(('S6 前的 vault 備份未在 {0} 秒內完成（schtasks /run → {1}；尚未完成的 channel：{2}），為避免清掉唯一的紀錄，S6 未執行。' -f $VaultTimeoutSec, $w.TriggerExitCode, (@($w.Missing) -join ', ')))
             $scenarioRuns.Add([pscustomobject]@{ Scenario = 'S6'; Status = 'Skipped'; StartUtc = $null; EndUtc = $null; Detail = 'vault 備份未完成' })
         }
         else {
@@ -352,7 +432,7 @@ try {
     Start-Sleep -Seconds 2
     $windowEnd = Get-FKE2EWholeSecond -Utc ([datetime]::UtcNow) -Up
     Wait-FKE2EUntil -Utc $windowEnd
-    Write-FKScenarioLine ('    匯出時段終點 EndUtc = {0}' -f (Format-FKE2EUtc -Value $windowEnd)) -Color DarkCyan
+    Write-FKE2EProgress ('    匯出時段終點 EndUtc = {0}' -f (Format-FKE2EUtc -Value $windowEnd)) -Color DarkCyan
 
     # 補上各情境 time.json 的起訖
     foreach ($s in $scenarioRuns) {
@@ -373,14 +453,14 @@ try {
 
     # ---- 6. 一鍵蒐證 ----
     Write-FKScenarioLine ''
-    Write-FKScenarioLine '[5] Invoke-ForensiKit（加密）' -Color Cyan
+    Write-FKE2EProgress '[5] Invoke-ForensiKit（加密）' -Color Cyan
     $password = New-FKE2ERandomSecureString
     $collection = Invoke-ForensiKit -CaseId ('E2E-{0}' -f $stamp) -Operator 'E2E harness' -StartUtc $windowStart -EndUtc $windowEnd -OutputRoot $packageDir -Password $password
-    Write-FKScenarioLine ('    Status={0}；DurationSec={1}；PackagePath={2}' -f $collection.Status, $collection.DurationSec, $collection.PackagePath) -Color Gray
+    Write-FKE2EProgress ('    Status={0}；DurationSec={1}；PackagePath={2}' -f $collection.Status, $collection.DurationSec, $collection.PackagePath) -Color Gray
 
     # ---- 7. 解密與完整性（AC6） ----
     Write-FKScenarioLine ''
-    Write-FKScenarioLine '[6] 解密、驗證、竄改測試' -Color Cyan
+    Write-FKE2EProgress '[6] 解密、驗證、竄改測試' -Color Cyan
     $ac6 = New-Object 'System.Collections.Generic.List[string]'
     $ac6Fail = New-Object 'System.Collections.Generic.List[string]'
 
@@ -449,12 +529,12 @@ try {
 
     # ---- 8. 讀取事件（以交付給接收方的解密版本為準） ----
     Write-FKScenarioLine ''
-    Write-FKScenarioLine '[7] 讀取證據包事件、比對預期' -Color Cyan
+    Write-FKE2EProgress '[7] 讀取證據包事件、比對預期' -Color Cyan
     $events = @(Get-FKE2EPackageEvent -PackageRoot $analysisRoot)
     $liveEvents = @($events | Where-Object { $_.Source -eq 'Live' })
     $vaultEvents = @($events | Where-Object { $_.Source -eq 'Vault' })
     $uniqueEvents = @(Select-FKE2EUniqueEvent -EventRecord (@($liveEvents) + @($vaultEvents)))
-    Write-FKScenarioLine ('    live {0} 筆、vault {1} 筆（去重後合計 {2} 筆）' -f $liveEvents.Count, $vaultEvents.Count, $uniqueEvents.Count) -Color Gray
+    Write-FKE2EProgress ('    live {0} 筆、vault {1} 筆（去重後合計 {2} 筆）' -f $liveEvents.Count, $vaultEvents.Count, $uniqueEvents.Count) -Color Gray
 
     # AC1：自動部分只量 DurationSec
     $dur = [double]$collection.DurationSec
@@ -613,7 +693,7 @@ finally {
     # ---- 10. 清理 ----
     if (-not $NoCleanup) {
         Write-FKScenarioLine ''
-        Write-FKScenarioLine '[8] 清理情境建立的項目' -Color Cyan
+        Write-FKE2EProgress '[8] 清理情境建立的項目' -Color Cyan
         foreach ($id in @('S1', 'S2', 'S4')) {
             if ($selected -notcontains $id) { continue }
             try { $null = & (Get-FKE2EScenarioScript -Id $id) -Cleanup }

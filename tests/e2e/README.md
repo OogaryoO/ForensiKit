@@ -38,7 +38,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 | 1 | `Install-FKPreservation`，等第一次 vault 備份完成 | 常駐保全是 AC5 的前提 |
 | 2 | 先跑 **S7**，之後才訂匯出時段起點 `StartUtc`（整秒） | S7 的事件刻意落在時段外，用來驗 AC2 |
 | 3 | 依序跑 S1–S5 | 產生要被找到的事件 |
-| 4 | 手動觸發一次 vault 備份並等它完成，再跑 **S6** 清除 Security log | 讓 vault 先存到 S1–S4 的事件，才能驗 AC5 |
+| 4 | 以 `schtasks /run` 觸發一次 vault 備份並等它完成，再跑 **S6** 清除 Security log | 讓 vault 先存到 S1–S4 的事件，才能驗 AC5 |
 | 5 | 訂時段終點 `EndUtc`；記錄 `winevt\Logs` 中同一組 channel 的原始大小 | AC3 的「整檔複製」基準 |
 | 6 | `Invoke-ForensiKit`（加密；密碼隨機產生、只在記憶體） | 受測主流程 |
 | 7 | `Unprotect-FKPackage` 解密 → `Test-FKPackage` → 竄改測試 | AC6 |
@@ -46,6 +46,12 @@ Set-ExecutionPolicy -Scope Process Bypass
 | 9 | 輸出結果表 | 貼到 T13 Issue |
 | 10 | 執行 S1、S2、S4 的 `-Cleanup` | 移除 fk_ 帳號、排程、Run 機碼 |
 
+**怎麼判斷 vault 備份「完成」**：不用 `Get-ScheduledTask`（VM 實測時一次要 20 秒，E2E 還曾卡在這一步超過 50 分鐘），
+而是看檔案：`vault\Security` 出現檔名時間在觸發之後的備份，**而且** `vault\action_log.jsonl` 中設定的每個 channel
+都有觸發之後的 `VaultBackup` 紀錄（`Test-FKE2EVaultBackupComplete`）。等待時每分鐘寫一行進度到 `progress.log`。
+
+> **跑之前**：VM 剛開機時 Defender、Windows Update、OneDrive 安裝會佔滿資源，以 SYSTEM 啟動的備份排程可能慢到
+> 半小時以上。建議登入後等工作管理員的 CPU 降下來再執行；主機也要留足夠的記憶體（VM 本身要 4 GB）。
 情境之間的順序固定為 **S7 → S1…S5 → S6**，與 `-Scenario` 的輸入順序無關。單一情境失敗不會中斷整體流程，
 會在結果表中標示，而且該情境的預期事件全部算未命中。
 
@@ -81,6 +87,7 @@ tests/e2e/run/e2e-<時間>/
 ├─ package/        Invoke-ForensiKit 的明文證據包與 .fkpkg
 ├─ decrypted/      解密後的證據包（AC2／AC4／AC5 以此為準）
 ├─ tamper/         竄改測試用的複本
+├─ progress.log    每一步的 UTC 時間（不經緩衝，從 VM 外也看得到跑到哪）
 ├─ e2e-result.md   結果表（直接貼到 T13 Issue）
 └─ e2e-result.json 完整結果
 ```
