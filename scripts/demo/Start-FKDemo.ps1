@@ -19,6 +19,11 @@
       7 限制與工具足跡
       8 結果摘要與收尾
 
+    -Short 是 5 分鐘版（簡報 live demo 與備援影片，見 docs/DEMO.md），只留主線：
+      1 事前部署 → 2 模擬入侵並清除 log → 3 一鍵匯出 → 4 從 vault 取回被清除的事件 → 5 完整性驗證 → 6 結果摘要
+    省略測試環境、S7 時段外雜訊、證據包結構與 manifest 細節、時段裁切、.fkpkg 竄改、限制與收尾；
+    時段起點取「目前這一分鐘」、終點取「下一分鐘」，不必等整分鐘（GUI 允許結束時間比現在晚 5 分鐘內）。
+
     安全（docs/TEST_PLAN.md 安全規則）：
       - 只能在 ForensiKit 測試 VM（C:\FK-TEST-VM.marker）內以系統管理員身分執行，否則立刻拒絕、不做任何事。
       - 第 3 章的 S6 會清除 Security log。跑完務必把 VM 還原到 clean-baseline。
@@ -37,6 +42,11 @@
     每一步結束後不暫停（GUI 那一步仍會等你按 Enter）。
 .PARAMETER NoCleanup
     結束時不移除情境建立的 fk_ 帳號、排程與 Run 機碼。
+.PARAMETER Short
+    5 分鐘版（簡報 live demo／備援影片）。不能與 -IncludeAllScenarios 一起用；一律不做收尾（之後直接還原快照）。
+.EXAMPLE
+    # 簡報 live demo／備援影片（5 分鐘版，步驟見 docs/DEMO.md）
+    .\scripts\demo\Start-FKDemo.ps1 -Short
 .EXAMPLE
     # VM 還原到 clean-baseline 後，以系統管理員開 Windows PowerShell（字型放大，視窗最大化）
     Set-ExecutionPolicy -Scope Process Bypass
@@ -54,7 +64,8 @@ param(
     [switch]$NoGui,
     [switch]$IncludeAllScenarios,
     [switch]$NoPause,
-    [switch]$NoCleanup
+    [switch]$NoCleanup,
+    [switch]$Short
 )
 
 $ErrorActionPreference = 'Stop'
@@ -92,7 +103,12 @@ function Wait-FKDemoKey {
 }
 
 function Show-FKDemoChapter {
-    param([Parameter(Mandatory = $true)][string]$Title, [string[]]$Explain = @())
+    <# 章節標題；章號自動遞增（-Short 省略章節時編號仍連續），-Unnumbered 不編號。 #>
+    param([Parameter(Mandatory = $true)][string]$Title, [string[]]$Explain = @(), [switch]$Unnumbered)
+    if (-not $Unnumbered) {
+        $demo.ChapterNo++
+        $Title = '{0}. {1}' -f $demo.ChapterNo, $Title
+    }
     $bar = '=' * 78
     Write-Host ''
     Write-Host $bar -ForegroundColor Green
@@ -148,6 +164,15 @@ function Wait-FKDemoNextMinute {
     }
     Write-Host ''
     return $target
+}
+
+function Get-FKDemoMinute {
+    <# 目前這一分鐘的起點（本機時間＝台灣時間，秒數歸零）；-Next 取下一分鐘。-Short 用，不必等待。 #>
+    param([switch]$Next)
+    $now = Get-Date
+    $m = $now.Date.AddHours($now.Hour).AddMinutes($now.Minute)
+    if ($Next) { $m = $m.AddMinutes(1) }
+    return $m
 }
 
 function Read-FKDemoSharedLine {
@@ -258,6 +283,8 @@ $demo = @{
     CaseId        = $CaseId
     Operator      = $Operator
     NoPause       = [bool]$NoPause
+    Short         = [bool]$Short
+    ChapterNo     = 0
     VaultRoot     = [string](& $fkModule { (Get-FKPreservationConfig).preservation.vaultRoot })
     Channels      = @(& $fkModule { @((Get-FKPreservationConfig).channels) | ForEach-Object { [string]$_ } })
     OutDir        = Join-Path -Path $WorkRoot -ChildPath 'out'
@@ -281,6 +308,9 @@ $demo = @{
 }
 foreach ($d in @($demo.OutDir, $demo.RecvDir, $demo.TamperDir)) { $null = New-Item -ItemType Directory -Path $d -Force }
 
+if ($Short -and $IncludeAllScenarios) { throw '-Short 與 -IncludeAllScenarios 不能一起用（5 分鐘版只跑 S1、S2、S4）。' }
+if ($Short) { $NoCleanup = [switch]$true }
+
 $scenarios = @('S1-BruteForceLogon', 'S2-BackdoorAccount', 'S4-Persistence')
 if ($IncludeAllScenarios) { $scenarios = @('S1-BruteForceLogon', 'S2-BackdoorAccount', 'S3-SuspiciousPowerShell', 'S4-Persistence', 'S5-ReconAndDns') }
 
@@ -296,7 +326,16 @@ Push-Location -LiteralPath $demo.ScenarioDir
 try {
 
 # ===========================================================================
-Show-FKDemoChapter -Title 'ForensiKit Demo：事件發生後，10 分鐘內交出可驗證的證據包' -Explain @(
+if ($Short) {
+Show-FKDemoChapter -Unnumbered -Title 'ForensiKit Demo：log 被清除之後，仍能交出可驗證的證據包' -Explain @(
+    '全程在測試 VM 內執行；攻擊只用 Windows 內建指令模擬，帳號一律以 fk_ 開頭。'
+    '黃色是步驟、白色是說明、青色是實際執行的指令，之後是指令的輸出。'
+    ''
+    '  1 事前部署   2 模擬入侵並清除 log   3 一鍵匯出   4 從 vault 取回   5 完整性驗證   6 結果摘要'
+)
+}
+else {
+Show-FKDemoChapter -Unnumbered -Title 'ForensiKit Demo：事件發生後，10 分鐘內交出可驗證的證據包' -Explain @(
     '情境：一台 Windows 端點疑似遭入侵，仍可開機、尚未修復。第一時間在現場的是資訊室人員，'
     '不是鑑識人員。ForensiKit 預先部署在端點上，事發時一鍵匯出「指定時段」的事件與執行紀錄，'
     '附上 SHA-256 與監管鏈紀錄，交給資安廠商或檢調。它不取代鑑識，而是把交付前的保全做好。'
@@ -307,10 +346,12 @@ Show-FKDemoChapter -Title 'ForensiKit Demo：事件發生後，10 分鐘內交�
     '  1 測試環境      2 事前部署（平時）   3 模擬入侵並清除 log   4 一鍵匯出'
     '  5 接收方檢視    6 完整性驗證         7 限制與工具足跡       8 結果摘要'
 )
+}
 Wait-FKDemoKey -Prompt '（按 Enter 開始）'
 
 # ===========================================================================
-Show-FKDemoChapter -Title '1. 測試環境'
+if (-not $Short) {
+Show-FKDemoChapter -Title '測試環境'
 
 Invoke-FKDemoStep -Title '確認這是 ForensiKit 測試 VM' -Explain @(
     '標記檔由 VM 建置腳本產生，記錄 OS、時區、Sysmon 版本與設定檔雜湊，讓結果可以重現。'
@@ -321,13 +362,27 @@ Invoke-FKDemoStep -Title '確認這是 ForensiKit 測試 VM' -Explain @(
     Get-TimeZone | Format-List Id, BaseUtcOffset
     'PowerShell ' + $PSVersionTable.PSVersion.ToString() + '（Windows 內建，不需另外安裝）'
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '2. 事前部署（平時就做好）' -Explain @(
+Show-FKDemoChapter -Title '事前部署（平時就做好）' -Explain @(
     '問題：Security log 預設上限只有 20 MB，忙碌的主機可能幾小時就把舊事件覆寫掉；'
     '攻擊者也常用 wevtutil cl 直接清除。等到發現入侵，關鍵紀錄往往已經不在了。'
 )
 
+if ($Short) {
+Invoke-FKDemoStep -Title '安裝常駐保全（一行指令）' -Explain @(
+    '(1) 加大事件記錄上限（下表 PreviousMB → TargetMB）'
+    '(2) 建立只有 SYSTEM 能寫入的 vault   (3) 註冊 SYSTEM 排程，每小時把 log 增量備份到 vault'
+) -Script {
+    $demo.InstallSinceUtc = [datetime]::UtcNow
+    $r = Install-FKPreservation
+    $r.LogSizesApplied | Format-Table Channel, PreviousMB, TargetMB, Status -AutoSize
+    'vault：{0}　排程已註冊：{1}　結果：{2}' -f $r.VaultRoot, $r.TaskRegistered, $r.Status
+    Wait-FKDemoVaultBackup -SinceUtc $demo.InstallSinceUtc
+}
+}
+else {
 Invoke-FKDemoStep -Title '安裝常駐保全' -Explain @(
     'Install-FKPreservation 做三件事：'
     '  (1) 加大各事件記錄的上限（Security 512 MB，其他 128 MB；只加大不縮小）'
@@ -353,12 +408,32 @@ Invoke-FKDemoStep -Title '確認 log 上限、vault 內容與權限' -Explain @(
 
     schtasks.exe /query /tn '\ForensiKit\VaultBackup' /fo LIST
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '3. 事發：模擬入侵，最後清除 Security log' -Explain @(
+Show-FKDemoChapter -Title '事發：模擬入侵，最後清除 Security log' -Explain @(
     '情境腳本位於 tests\e2e\scenarios，只用 Windows 內建指令產生「看起來像攻擊」的紀錄。'
 )
 
+if ($Short) {
+Invoke-FKDemoStep -Title '訂下蒐證時段的起點' -Explain @(
+    '取「目前這一分鐘」當起點（GUI 的時段只到「分」）。內部一律用 UTC，畫面上顯示台灣時間。'
+) -Script {
+    $demo.Start = Get-FKDemoMinute
+    '蒐證時段起點：{0:yyyy-MM-dd HH:mm}（台灣時間）＝ {1:yyyy-MM-dd HH:mm}Z（UTC）' -f $demo.Start, $demo.Start.ToUniversalTime()
+}
+
+Invoke-FKDemoStep -Title 'S1、S2、S4：暴力破解 → 後門帳號 → 持久化' -Explain @(
+    'S1 對 fk_victim 用錯誤密碼連線 6 次、最後成功（4625×6、4624）——約 40 秒'
+    'S2 新增 fk_backdoor 並加入 Administrators（4720、4732）'
+    'S4 建立排程 fk_updater 與 HKCU Run 自啟機碼（4698）'
+) -Script {
+    .\S1-BruteForceLogon.ps1
+    .\S2-BackdoorAccount.ps1
+    .\S4-Persistence.ps1
+}
+}
+else {
 Invoke-FKDemoStep -Title 'S7：時段開始之前的雜訊' -Explain @(
     '在蒐證時段開始「之前」先跑一次可疑 PowerShell。這些事件不應該出現在證據包裡，'
     '用來驗證 ForensiKit 只匯出指定時段。'
@@ -379,6 +454,7 @@ foreach ($s in $scenarios) {
     $file = '.\{0}.ps1' -f $s
     Invoke-FKDemoStep -Title ('{0}：{1}' -f $s.Substring(0, 2), $info[0]) -Explain @($info[1], $info[2]) -Script ([scriptblock]::Create("& '$file'"))
 }
+}
 
 Invoke-FKDemoStep -Title '清除之前：攻擊事件確實在 Security log 裡' -Explain @(
     '4625 登入失敗、4720 建立帳號、4732 加入群組、4698 建立排程。'
@@ -388,9 +464,11 @@ Invoke-FKDemoStep -Title '清除之前：攻擊事件確實在 Security log 裡'
         Format-Table TimeCreated, Id, RecordId, @{ n = '帳號／排程'; e = { Get-FKDemoEventField -Record $_ -Name 'TargetUserName', 'TaskName' } } -AutoSize
 }
 
+$backupNote = '換句話說：「最後一次備份之後、log 被清除之前」發生的事件，仍然救不回來（見第 7 章）。'
+if ($Short) { $backupNote = '換句話說：「最後一次備份之後、log 被清除之前」發生的事件，仍然救不回來（已知限制）。' }
 Invoke-FKDemoStep -Title '觸發一次 vault 備份' -Explain @(
     '實際部署時排程每小時自動備份；Demo 為了節省時間，在清除之前手動觸發一次。'
-    '換句話說：「最後一次備份之後、log 被清除之前」發生的事件，仍然救不回來（見第 7 章）。'
+    $backupNote
 ) -Script {
     $demo.BackupSinceUtc = [datetime]::UtcNow
     schtasks.exe /run /tn '\ForensiKit\VaultBackup'
@@ -412,15 +490,25 @@ Invoke-FKDemoStep -Title 'S6：攻擊者清除 Security log（反鑑識）' -Exp
     '現行 Security log 中剩下的攻擊事件：{0} 筆' -f $demo.LiveAfterClear
 }
 
+if ($Short) {
+Invoke-FKDemoStep -Title '訂下蒐證時段的終點' -Explain @(
+    '取「下一分鐘」，確保 S6 的事件都在時段之內（GUI 允許結束時間比現在晚 5 分鐘以內）。'
+) -Script {
+    $demo.End = Get-FKDemoMinute -Next
+    '蒐證時段終點：{0:yyyy-MM-dd HH:mm}（台灣時間）＝ {1:yyyy-MM-dd HH:mm}Z（UTC）' -f $demo.End, $demo.End.ToUniversalTime()
+}
+}
+else {
 Invoke-FKDemoStep -Title '訂下蒐證時段的終點' -Explain @(
     '同樣等到下一個整分鐘，確保 S6 的事件都在時段之內。'
 ) -Script {
     $demo.End = Wait-FKDemoNextMinute
     '蒐證時段終點：{0:yyyy-MM-dd HH:mm}（台灣時間）＝ {1:yyyy-MM-dd HH:mm}Z（UTC）' -f $demo.End, $demo.End.ToUniversalTime()
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '4. 一鍵匯出' -Explain @(
+Show-FKDemoChapter -Title '一鍵匯出' -Explain @(
     '這是資訊室人員事發時唯一要做的事：選時段、設密碼、按一個按鈕。'
     '匯出內容：7 個事件記錄 channel 的指定時段（現行 log ＋ vault 備份）、Prefetch、排程、服務、'
     '自啟項、行程、網路連線、DNS 快取，以及 manifest（SHA-256）、action log、監管鏈表單。'
@@ -447,6 +535,7 @@ else {
         ('  迄        {0:yyyy-MM-dd HH:mm}（台灣時間）' -f $demo.End)
         ('  輸出位置  {0}（VM 裡沒有隨身碟；實務上會選隨身碟）' -f $demo.OutDir)
         '  密碼      自訂，輸入兩次'
+        '（GUI 的開始時間預設是 7 天前、結束時間預設是開窗當下這一分鐘，兩個都要改成上面的值）'
         '按「開始匯出」。完成後畫面會以大字顯示 manifest SHA-256，實務上要抄寫到紙本監管鏈表單。'
     ) -Script {
         $demo.GuiLaunched = Get-Date
@@ -464,7 +553,8 @@ else {
 }
 
 # ===========================================================================
-Show-FKDemoChapter -Title '5. 接收方檢視（資安廠商或檢調收到證據包之後）'
+if ($Short) { Show-FKDemoChapter -Title '接收方：從 vault 取回被清除的事件' }
+else { Show-FKDemoChapter -Title '接收方檢視（資安廠商或檢調收到證據包之後）' }
 
 Invoke-FKDemoStep -Title '記錄 .fkpkg 的雜湊並解密' -Explain @(
     '.fkpkg 格式：Deflate 壓縮 → AES-256-CBC 加密，金鑰由密碼經 PBKDF2-HMAC-SHA256（200,000 次）推導，'
@@ -476,6 +566,13 @@ Invoke-FKDemoStep -Title '記錄 .fkpkg 的雜湊並解密' -Explain @(
     '解密到：' + $demo.Root
 }
 
+if ($Short) {
+    # 接收方檢查 manifest 與時段裁切要用到，畫面上不展開（5 分鐘版省略 manifest 細節）
+    $demo.Manifest = Get-Content -LiteralPath (Join-Path -Path $demo.Root -ChildPath 'manifest.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $demo.Actions = @(Get-Content -LiteralPath (Join-Path -Path $demo.Root -ChildPath 'action_log.jsonl') -Encoding UTF8 |
+        Where-Object { $_.Trim() } | ForEach-Object { ConvertFrom-Json -InputObject $_ })
+}
+else {
 Invoke-FKDemoStep -Title '證據包結構' -Explain @(
     'evtx\live：現行 log 依時段匯出；evtx\vault：vault 備份依時段匯出；artifacts：其他執行痕跡。'
 ) -Script {
@@ -514,6 +611,7 @@ Invoke-FKDemoStep -Title 'chain_of_custody.txt：監管鏈表單' -Explain @(
 ) -Script {
     Get-Content -LiteralPath (Join-Path -Path $demo.Root -ChildPath 'chain_of_custody.txt') -Encoding UTF8
 }
+}
 
 Invoke-FKDemoStep -Title '現行 log 匯出：攻擊事件已經被清掉' -Explain @(
     'evtx\live\Security.evtx 是從「現在的」Security log 依時段匯出的，只看得到清除之後的事件。'
@@ -534,6 +632,7 @@ Invoke-FKDemoStep -Title '從 vault 取回被清除的攻擊事件（本 Demo �
     '從 vault 取回的攻擊事件：{0} 筆（現行 Security log 中：{1} 筆）' -f $demo.VaultEvents.Count, $demo.LiveAfterClear
 }
 
+if (-not $Short) {
 Invoke-FKDemoStep -Title '時段裁切：每一筆事件都在指定時段內' -Explain @(
     '逐筆檢查證據包中所有 .evtx 的事件時間。S7 的雜訊發生在時段起點之前，不應該出現。'
 ) -Script {
@@ -557,9 +656,10 @@ Invoke-FKDemoStep -Title 'artifact：持久化的痕跡也被收進來' -Explain
                         (Join-Path -Path $demo.Root -ChildPath 'artifacts\autoruns.json') -Pattern 'fk_updater' -SimpleMatch |
         Select-Object -First 6 | Format-Table Filename, LineNumber, @{ n = '內容'; e = { $_.Line.Trim() } } -AutoSize
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '6. 完整性驗證' -Explain @(
+Show-FKDemoChapter -Title '完整性驗證' -Explain @(
     '接收方要能確認：證據包內容與現場匯出時完全相同，而且不必信任 ForensiKit 本身。'
 )
 
@@ -599,6 +699,7 @@ Invoke-FKDemoStep -Title '竄改測試：把證據包複本中 Security.evtx 的
     $demo.TamperResult | Format-List IsValid, Mismatched, Missing, Extra
 }
 
+if (-not $Short) {
 Invoke-FKDemoStep -Title '竄改測試：加密檔 .fkpkg 被改 1 個位元組' -Explain @(
     '解密前先驗證 HMAC，被改過的加密檔會被拒絕，而且不會在目的地產生任何檔案。'
 ) -Script {
@@ -617,9 +718,11 @@ Invoke-FKDemoStep -Title '竄改測試：加密檔 .fkpkg 被改 1 個位元組'
     }
     '目的地是否產生了檔案：' + (Test-Path -LiteralPath $dest)
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '7. 限制與工具足跡' -Explain @(
+if (-not $Short) {
+Show-FKDemoChapter -Title '限制與工具足跡' -Explain @(
     '目前做不到的事：'
     '  - 不擷取記憶體、$MFT／USN Journal、被鎖定的登錄 hive，也不做全碟映像。'
     '  - 雜湊沒有數位簽章與 RFC 3161 可信時戳；完整性證明依賴 SHA-256 與紙本監管鏈表單。'
@@ -634,10 +737,26 @@ Invoke-FKDemoStep -Title 'ForensiKit 在主機上留下了什麼' -Explain @(
     Get-ChildItem -LiteralPath (Split-Path -Path $demo.VaultRoot -Parent) | Format-Table Mode, Name, LastWriteTime -AutoSize
     schtasks.exe /query /tn '\ForensiKit\VaultBackup' /fo LIST
 }
+}
 
 # ===========================================================================
-Show-FKDemoChapter -Title '8. 結果摘要'
+Show-FKDemoChapter -Title '結果摘要'
 
+if ($Short) {
+Invoke-FKDemoStep -Title '這次 Demo 的結果' -Script {
+    $t = @($demo.Actions | ForEach-Object { ConvertTo-FKDemoUtc -Value $_.timeUtc } | Sort-Object)
+    $sec = if ($t.Count -ge 2) { [int]($t[-1] - $t[0]).TotalSeconds } else { $null }
+    @(
+        [pscustomobject]@{ 項目 = '匯出耗時（action log 首尾）'; 結果 = ('{0} 秒' -f $sec) }
+        [pscustomobject]@{ 項目 = '清除後，現行 Security log 中的攻擊事件'; 結果 = ('{0} 筆' -f $demo.LiveAfterClear) }
+        [pscustomobject]@{ 項目 = '從 vault 取回的攻擊事件'; 結果 = ('{0} 筆' -f @($demo.VaultEvents).Count) }
+        [pscustomobject]@{ 項目 = 'Test-FKPackage（原始證據包）'; 結果 = $(if ($demo.Verify.IsValid) { '通過' } else { '失敗' }) }
+        [pscustomobject]@{ 項目 = '獨立重算 SHA-256'; 結果 = ('{0}/{1} 一致' -f @($demo.HashCheck | Where-Object { $_.一致 }).Count, @($demo.HashCheck).Count) }
+        [pscustomobject]@{ 項目 = '竄改 1 個位元組'; 結果 = ('偵測到：{0}' -f (@($demo.TamperResult.Mismatched) -join ', ')) }
+    ) | Format-Table -AutoSize -Wrap
+}
+}
+else {
 Invoke-FKDemoStep -Title '這次 Demo 的結果' -Script {
     $t = @($demo.Actions | ForEach-Object { ConvertTo-FKDemoUtc -Value $_.timeUtc } | Sort-Object)
     $sec = if ($t.Count -ge 2) { [int]($t[-1] - $t[0]).TotalSeconds } else { $null }
@@ -652,6 +771,7 @@ Invoke-FKDemoStep -Title '這次 Demo 的結果' -Script {
         [pscustomobject]@{ 項目 = '竄改 1 個位元組（.fkpkg）'; 結果 = $(if ($demo.FkpkgTamperRejected) { '解密被拒絕' } else { '未被拒絕' }) }
     ) | Format-Table -AutoSize -Wrap
 }
+}
 
 if (-not $NoCleanup) {
     Invoke-FKDemoStep -Title '收尾：移除情境建立的帳號、排程與機碼' -Explain @(
@@ -664,7 +784,7 @@ if (-not $NoCleanup) {
 }
 
 Write-Host ''
-Write-Host '  Demo 結束。Security log 已被清除：請把 VM 還原到 clean-baseline 快照。' -ForegroundColor Red
+Write-Host '  Demo 結束。Security log 已被清除：請把 VM 還原到乾淨的快照（clean-baseline-20261208 或 demo-ready）。' -ForegroundColor Red
 Write-Host ('  證據包與解密結果在 {0}，只能留在 VM 內。' -f $WorkRoot) -ForegroundColor Red
 Write-Host ''
 
@@ -672,7 +792,7 @@ Write-Host ''
 catch {
     Write-Host ''
     Write-Host ('Demo 中斷：{0}' -f $_.Exception.Message) -ForegroundColor Red
-    Write-Host '請把 VM 還原到 clean-baseline 快照後再重跑。' -ForegroundColor Red
+    Write-Host '請把 VM 還原到乾淨的快照（clean-baseline-20261208 或 demo-ready）後再重跑。' -ForegroundColor Red
     throw
 }
 finally {
