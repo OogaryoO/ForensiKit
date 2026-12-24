@@ -16,6 +16,11 @@
         任何步驟 Failed 或 Partial 時整體 Status = 'Partial'，仍會產出 manifest；manifest 本身失敗時 Status = 'Failed'。
         Skipped（例如沒裝 Sysmon、沒有 vault）不影響整體狀態。
 
+        中途被中止（Ctrl+C、關閉 GUI、PowerShell.Stop）或發生未預期的錯誤，且 manifest.json 尚未寫入時，
+        action log 最後會補一筆 action = 'Abort'、status = 'Failed'，註明停在哪個階段與原因。
+        沒有 manifest.json 也沒有 Abort 的證據包，表示程序被強制結束、當機或斷電（來不及寫入）。
+        manifest 完成之後（加密途中）才中止時不寫 Abort：明文證據包已完整，未完成的 .fkpkg 會被刪除。
+
         加密（契約第 4 節的 manifest 規則）：
           - 要加密時，在產生 manifest 之前先寫一筆 EncryptPackage（detail 註明「將於 manifest 之後加密」），
             加密本身在 manifest 與 Close-FKActionLog 之後執行，不寫入證據包內的 action log。
@@ -116,11 +121,15 @@
     $manifestSha = $null
     $status = 'OK'
     $previousLog = Get-FKActionLogPath
+    $stage = '開始蒐證'
+    $finished = $false
+    $abortError = $null
     $null = Open-FKActionLog -PackageRoot $packageRoot
     try {
         Write-FKAction -Action 'StartCollection' -Target $packageRoot -Detail ('案號={0}；操作者={1}；時段={2} ～ {3}；電腦={4}' -f $CaseId, $Operator, (ConvertTo-FKIsoUtc -Date $StartUtc), (ConvertTo-FKIsoUtc -Date $EndUtc), $env:COMPUTERNAME) -Status 'OK'
 
         # 單一步驟失敗不中斷，仍要產出 manifest（契約第 3 節、TASKS.md T09）
+        $stage = '匯出事件記錄'
         try {
             foreach ($r in @(Export-FKEventLog -StartUtc $StartUtc -EndUtc $EndUtc -Destination (Join-Path $packageRoot 'evtx') -IncludeVault)) {
                 $results.Add($r)
@@ -131,6 +140,7 @@
             $results.Add([pscustomobject]@{ Channel = '*'; Source = 'Live'; Path = $null; EventCount = $null; Status = 'Failed' })
         }
 
+        $stage = '收集 artifact'
         try {
             foreach ($r in @(Get-FKArtifact -StartUtc $StartUtc -EndUtc $EndUtc -Destination (Join-Path $packageRoot 'artifacts'))) {
                 $results.Add($r)
@@ -151,6 +161,7 @@
         }
 
         # manifest 會把 action_log.jsonl 一起雜湊，所以之後不可再寫 action log
+        $stage = '產生 manifest'
         try {
             $manifest = New-FKManifest -PackageRoot $packageRoot -CaseId $CaseId -Operator $Operator -StartUtc $StartUtc -EndUtc $EndUtc
             $manifestSha = $manifest.ManifestSha256
@@ -159,10 +170,26 @@
             Write-Warning ("無法產生 manifest：{0}" -f $_.Exception.Message)
             $status = 'Failed'
         }
+        $finished = $true
+    }
+    catch {
+        # 只記下原因再往外丟。Ctrl+C 與 PowerShell.Stop() 不會進 catch，只會執行 finally
+        $abortError = $_.Exception.Message
+        throw
     }
     finally {
-        if ($previousLog) { $null = Open-FKActionLog -PackageRoot (Split-Path -Path $previousLog -Parent) }
-        else { Close-FKActionLog }
+        try {
+            # 中途被中止時補一筆 Abort（#40）。manifest.json 已寫入時不可再動 action log，否則雜湊會對不上
+            if (-not $finished -and -not (Test-Path -LiteralPath (Join-Path $packageRoot 'manifest.json'))) {
+                $reason = '執行被中止（Ctrl+C、關閉 GUI 或 PowerShell.Stop）'
+                if ($abortError) { $reason = '發生未預期的錯誤：{0}' -f $abortError }
+                Write-FKAction -Action 'Abort' -Target $packageRoot -Detail ('在「{0}」階段{1}；未產生 manifest，證據包不完整' -f $stage, $reason) -Status 'Failed'
+            }
+        }
+        finally {
+            if ($previousLog) { $null = Open-FKActionLog -PackageRoot (Split-Path -Path $previousLog -Parent) }
+            else { Close-FKActionLog }
+        }
     }
 
     # ---- 加密（action log 已關閉） ----
