@@ -11,6 +11,8 @@
 BeforeAll {
     Import-Module (Join-Path $PSScriptRoot '..\..\src\ForensiKit\ForensiKit.psd1') -Force -ErrorAction Stop
     $script:Me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    # 測試建立的檔案擁有者：一般環境是目前使用者；以系統管理員執行（例如 CI）時是 BUILTIN\Administrators
+    $script:Trusted = @($script:Me, 'S-1-5-32-544')
     $script:IsAdmin = ([System.Security.Principal.WindowsPrincipal][System.Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 
     function New-TestTree {
@@ -26,7 +28,7 @@ Describe 'Assert-FKTrustedTree' -Tag 'T06', 'Security' {
 
     It '擁有者都受信任、沒有連結時不 throw' {
         $root = New-TestTree
-        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Me } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid @($S) } } | Should -Not -Throw
+        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Trusted } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid $S } } | Should -Not -Throw
     }
 
     It '有項目的擁有者不受信任時 throw（例如一般使用者預先建立的目錄）' {
@@ -39,14 +41,14 @@ Describe 'Assert-FKTrustedTree' -Tag 'T06', 'Security' {
         $outside = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Directory -Path $outside
         $null = New-Item -ItemType Junction -Path (Join-Path $root 'module\ForensiKit\Public') -Target $outside
-        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Me } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid @($S) } } | Should -Throw -ExpectedMessage '*junction*'
+        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Trusted } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid $S } } | Should -Throw -ExpectedMessage '*junction*'
     }
 
     It '根目錄本身是 junction 時 throw' {
         $target = New-TestTree
         $link = Join-Path $TestDrive ([guid]::NewGuid().ToString('N'))
         $null = New-Item -ItemType Junction -Path $link -Target $target
-        { InModuleScope ForensiKit -Parameters @{ P = $link; S = $script:Me } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid @($S) } } | Should -Throw -ExpectedMessage '*junction*'
+        { InModuleScope ForensiKit -Parameters @{ P = $link; S = $script:Trusted } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid $S } } | Should -Throw -ExpectedMessage '*junction*'
     }
 
     It '檔案有其他硬連結時 throw' {
@@ -54,7 +56,7 @@ Describe 'Assert-FKTrustedTree' -Tag 'T06', 'Security' {
         $outside = Join-Path $TestDrive ([guid]::NewGuid().ToString('N') + '.txt')
         [System.IO.File]::WriteAllText($outside, 'victim')
         $null = New-Item -ItemType HardLink -Path (Join-Path $root 'action_log.jsonl') -Target $outside
-        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Me } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid @($S) } } | Should -Throw -ExpectedMessage '*硬連結*'
+        { InModuleScope ForensiKit -Parameters @{ P = $root; S = $script:Trusted } { param($P, $S) Assert-FKTrustedTree -Path $P -TrustedSid $S } } | Should -Throw -ExpectedMessage '*硬連結*'
     }
 
     It '目錄不存在時 throw' {
