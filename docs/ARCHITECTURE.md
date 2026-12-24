@@ -6,7 +6,7 @@
 ## 1. 技術選擇
 
 - **PowerShell 5.1**（Windows 10/11 內建）＋ .NET Framework 類別；不依賴任何第三方執行檔。
-- 測試：**Pester 5**（`Install-Module Pester -Scope CurrentUser -Force -SkipPublisherCheck`）。
+- 測試：**Pester 5**，與 CI 相同固定 5.7.1（`Install-Module Pester -RequiredVersion 5.7.1 -Scope CurrentUser -Force -SkipPublisherCheck`）。
 - 靜態檢查：**PSScriptAnalyzer**。
 - GUI：WinForms（`System.Windows.Forms`）。
 - 需要系統管理員權限才能執行蒐證與保全。

@@ -9,8 +9,8 @@
     PowerShellVersion    = '5.1'
     CompatiblePSEditions = @('Desktop')
 
-    # 依 docs/ARCHITECTURE.md 第 7 節列出所有契約中的公開函式。
-    # 尚未實作的函式不會報錯，只是不存在；實際匯出以 ForensiKit.psm1 的 Export-ModuleMember（Public/ 下的檔案）為準。
+    # 依 docs/ARCHITECTURE.md 第 7 節列出所有契約中的公開函式；
+    # 實際匯出以 ForensiKit.psm1 的 Export-ModuleMember（Public/ 下的檔案）為準，兩者應保持一致。
     FunctionsToExport    = @(
         'Write-FKAction'
         'Get-FKConfig'
