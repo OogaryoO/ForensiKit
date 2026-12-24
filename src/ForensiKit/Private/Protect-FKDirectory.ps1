@@ -10,6 +10,9 @@
           SYSTEM 與 Administrators 完全控制、Users 讀取與執行。
         權限都會繼承到子目錄與檔案（之後由排程建立的備份檔也適用）。
         以 SID 指定帳戶，中英文 Windows 都適用。
+        擁有者一併設為 Administrators：一般使用者若搶先建立這個目錄，會因為是擁有者而保有 WRITE_DAC，
+        只改 DACL 擋不住。目錄本身是 junction／symbolic link 時拒絕套用。
+        套用後以 Assert-FKTrustedTree 檢查既有子項目（擁有者、reparse point、硬連結），不符時 throw。
 
     .PARAMETER Path
         要設定的目錄（必須已存在）。
@@ -50,10 +53,18 @@
         $rules += New-Object System.Security.AccessControl.FileSystemAccessRule($users, $read, $inherit, $propagation, $allow)
     }
 
+    $dir = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+    if (-not $dir.PSIsContainer) { throw "不是目錄：$Path" }
+    if (($dir.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -eq [System.IO.FileAttributes]::ReparsePoint) {
+        throw "安全檢查失敗：$($dir.FullName) 是 junction 或 symbolic link，拒絕套用 ACL。請人工檢查並移除後再執行。"
+    }
+
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
+    $acl.SetOwner($admins)                          # 收回擁有者（擁有者隱含 WRITE_DAC）
     $acl.SetAccessRuleProtection($true, $false)   # 不繼承上層、不保留原本繼承的權限
     foreach ($rule in $rules) { $acl.AddAccessRule($rule) }
-
-    $dir = Get-Item -LiteralPath $Path -ErrorAction Stop
     $dir.SetAccessControl($acl)
+
+    # 套用後一般使用者已無法在根目錄新增項目；再確認既有內容沒有被預先植入
+    Assert-FKTrustedTree -Path $dir.FullName
 }

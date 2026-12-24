@@ -8,6 +8,8 @@
           1. 以 wevtutil sl <channel> /ms:<bytes> 加大每個 channel 的上限（只加大不縮小；channel 不存在則略過）。
           2. 把模組複製到 <安裝目錄>\module\，寫入設定檔 preservation.json 與排程啟動腳本 bin\VaultBackup.ps1，
              安裝目錄設為只有 SYSTEM 與 Administrators 可寫入（避免一般使用者竄改以 SYSTEM 執行的腳本）。
+             寫入任何檔案前會先鎖定安裝目錄（擁有者改為 Administrators）並檢查是否遭預先植入
+             （非管理員擁有的項目、junction／symbolic link、硬連結）；不通過時輸出 Warning、Status = 'Failed'，不寫入任何檔案。
           3. 建立 vault 並設定 ACL：SYSTEM 完全控制、Administrators 唯讀、其他人無權限、不繼承。
           4. 註冊（或覆寫）排程工作 \ForensiKit\VaultBackup，並立即執行一次。
         可以重複執行（冪等）。單一 channel 設定失敗時 Status = 'Partial'，其他步驟照常進行；
@@ -51,10 +53,20 @@
     if (-not (Test-Path -LiteralPath $installRoot -PathType Container)) {
         $null = New-Item -ItemType Directory -Path $installRoot -Force
     }
+    # 在寫入任何檔案（包括 action log）之前先鎖定安裝目錄並檢查是否遭預先植入：
+    # C:\ProgramData 預設允許一般使用者建立子目錄，搶先建立的人會是擁有者，可以竄改 SYSTEM 執行的腳本。
+    try {
+        Protect-FKDirectory -Path $installRoot -Mode InstallRoot
+    }
+    catch {
+        Write-Warning "安裝目錄 $installRoot 未通過安全檢查，停止安裝：$($_.Exception.Message)"
+        return $result
+    }
     $previousLog = Get-FKActionLogPath
     $null = Open-FKActionLog -PackageRoot $installRoot
     try {
         Write-FKAction -Action 'InstallPreservation' -Target $env:COMPUTERNAME -Detail "開始安裝；vaultRoot=$vaultRoot" -Status 'OK'
+        Write-FKAction -Action 'ProtectInstallRoot' -Target $installRoot -Detail 'ACL：擁有者 Administrators；SYSTEM/Administrators 完全控制、Users 讀取；已確認沒有非管理員擁有的項目、連結或硬連結' -Status 'OK'
 
         # ---- 1. 加大 log 上限 ----
         $sizes = New-Object System.Collections.Generic.List[object]
@@ -117,7 +129,7 @@
             ) -join "`r`n"
             [System.IO.File]::WriteAllText($runnerPath, $runner + "`r`n", (New-Object System.Text.UTF8Encoding($true)))
 
-            Protect-FKDirectory -Path $installRoot -Mode InstallRoot
+            # 安裝目錄已在開頭鎖定，新檔案繼承相同 ACL
             Write-FKAction -Action 'InstallFiles' -Target $installRoot -Detail "模組 → $moduleDest；設定 → $configDest；啟動腳本 → $runnerPath；ACL：SYSTEM/Administrators 完全控制、Users 讀取" -Status 'OK'
         }
         catch {
