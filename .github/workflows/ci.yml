@@ -24,11 +24,11 @@ jobs:
           Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
           $PSVersionTable.PSVersion.ToString()
 
-      - name: PSScriptAnalyzer (src, gui)
+      - name: PSScriptAnalyzer (src, gui, tests/e2e)
         run: |
           $ErrorActionPreference = 'Stop'
           Import-Module PSScriptAnalyzer -RequiredVersion 1.25.0
-          $results = @(foreach ($p in @('src', 'gui') | Where-Object { Test-Path $_ }) {
+          $results = @(foreach ($p in @('src', 'gui', 'tests/e2e') | Where-Object { Test-Path $_ }) {
               Invoke-ScriptAnalyzer -Path $p -Recurse -Severity Warning, Error
           })
           if ($results.Count -gt 0) {
