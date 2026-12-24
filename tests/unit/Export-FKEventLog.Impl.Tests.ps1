@@ -194,7 +194,7 @@ Describe 'Export-FKEventLog 實作細節（T04）' -Tag 'T04' {
 
         BeforeEach {
             $script:vaultRoot = Join-Path $TestDrive ('vault-' + [guid]::NewGuid().ToString('N'))
-            # 不帶 -Path 的 Get-FKConfig（預設設定）才 Mock；-Path（讀已安裝的 preservation.json）走真的實作
+            # 不帶 -Path 的 Get-FKConfig（預設設定）在這裡 Mock；讀已安裝 preservation.json 的 -Path 呼叫由需要的測試另外 Mock
             Mock Get-FKConfig -ModuleName ForensiKit -ParameterFilter { [string]::IsNullOrEmpty($Path) } { New-ImplConfig -Channels 'Security' -VaultRoot $script:vaultRoot }
             # 安裝目錄導到 TestDrive（預設尚未安裝），不讀執行測試電腦上的 C:\ProgramData\ForensiKit
             $script:installRoot = Join-Path $TestDrive ('install-' + [guid]::NewGuid().ToString('N'))
@@ -206,7 +206,10 @@ Describe 'Export-FKEventLog 實作細節（T04）' -Tag 'T04' {
             New-Item -ItemType Directory -Path $script:installRoot -Force | Out-Null
             $cfg = Get-Content -LiteralPath (Join-Path $PSScriptRoot '..\..\src\ForensiKit\config\default-profile.json') -Raw -Encoding UTF8 | ConvertFrom-Json
             $cfg.preservation.vaultRoot = $custom
-            [System.IO.File]::WriteAllText((Join-Path $script:installRoot 'preservation.json'), ($cfg | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding $false))
+            $installed = Join-Path $script:installRoot 'preservation.json'
+            [System.IO.File]::WriteAllText($installed, ($cfg | ConvertTo-Json -Depth 10), (New-Object System.Text.UTF8Encoding $false))
+            # 明確 Mock 讀取已安裝設定的呼叫（Pester 6 不會在沒有符合的 Mock 時改呼叫原函式）
+            Mock Get-FKConfig -ModuleName ForensiKit -ParameterFilter { $Path -eq $installed } { $cfg }
             New-VaultBackup -Root $custom -Channel 'Security' -Names @('20261120T020000Z.evtx')
             New-VaultBackup -Root $script:vaultRoot -Channel 'Security' -Names @('20261120T020500Z.evtx')
 
