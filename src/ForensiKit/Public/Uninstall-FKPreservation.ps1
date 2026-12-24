@@ -9,6 +9,8 @@
         - 未指定 -KeepVault 時刪除 vault：vault 對 Administrators 是唯讀，所以先以 takeown 取得擁有權、
           icacls 授予 Administrators 完全控制後再刪除。
         - 不會把事件記錄上限改回原值（縮小上限可能讓尚未匯出的事件被覆寫）。
+        - 寫入 action log 與刪除檔案之前，先以 Protect-FKDirectory 鎖定安裝目錄並檢查是否遭預先植入
+          （非管理員擁有的項目、junction／symbolic link、硬連結）；不通過時 throw，不刪除任何檔案。
         刪除 vault 無法復原，預設會要求確認（ConfirmImpact = High），自動化時請加 -Confirm:$false。
         尚未安裝時不會 throw，回傳 Status = 'Skipped'。需要系統管理員權限。
 
@@ -55,6 +57,8 @@
     if (-not (Test-Path -LiteralPath $installRoot -PathType Container)) {
         $null = New-Item -ItemType Directory -Path $installRoot -Force
     }
+    # 寫 action log、遞迴刪除之前先鎖定安裝目錄並檢查是否遭預先植入（junction 會讓刪除跑到目錄外、硬連結會讓寫入改到別的檔案）
+    Protect-FKDirectory -Path $installRoot -Mode InstallRoot
     $previousLog = Get-FKActionLogPath
     $null = Open-FKActionLog -PackageRoot $installRoot
     $failed = 0
